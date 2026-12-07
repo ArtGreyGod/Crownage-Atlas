@@ -1,0 +1,6 @@
+{
+  "name": "Crownage Atlas",
+  "description": "A dark tactical reimagining of Crownage.io with live battle odds previews, visible order controls, guided onboarding, raidable caravan routes, border forts, naval rally ports, and a built-in QoL & Rules Guide.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
