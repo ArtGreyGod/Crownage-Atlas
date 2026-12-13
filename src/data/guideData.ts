@@ -52,7 +52,7 @@ export const HOW_TO_PLAY_RULES: RuleCard[] = [
     index: '04',
     title: 'Assault Corridors & Forward Garrisons',
     summary:
-      'Drag free Assault Corridors (3, up to 3 lanes) to channel border attacks along a tight axis with +18% offensive punch. Place Forward Garrisons (4, 80g + troops) to station entrenched local detachments (+35% def) that absorb enemy pushes and can Reinforce, Sortie [E], or Recall.',
+      'Drag free Assault Corridors (3, up to 4 lanes) to channel border attacks along a tight axis with +18% offensive punch. Place Forward Garrisons (4, 80g + troops) to station entrenched local detachments (+35% def) that absorb enemy pushes and can Reinforce, Sortie [E], or Recall.',
     keyFormula: 'Corridor: Free (+18% Punch) · Garrison: 80g + Troops (+35% Def, Radius 8)',
     proTip:
       'Combine an Assault Corridor with a Siege Corps Regiment and a forward Outpost to crack stubborn Border Forts on Highland Ridges.',
@@ -70,12 +70,12 @@ export const HOW_TO_PLAY_RULES: RuleCard[] = [
   {
     id: 'forts-ports-pacts',
     index: '06',
-    title: 'Border Forts, Coastal Ports & Influence Diplomacy',
+    title: 'Border Forts, Coastal Ports, Alliances & War Declarations',
     summary:
-      'Border Forts (7, 145g) project a permanent +65% garrison ring stacking with Timberland (+25%) and Highlands (+50%). Coastal Ports (8, 135g) launch amphibious fleets [F] and sea convoys. Open Statecraft Council (C) → Diplomacy to spend Diplomatic Influence on Cultural Exchanges, Trade Charters, Formal Pacts, Casus Belli Claims (+10% assault, -50% War Weariness), or Incite Unrest (-24 rival Stability).',
-    keyFormula: 'Exchange 35 Inf · Charter 45 Inf · Pact 55 Inf · Claim 30 Inf · Unrest 65 Inf',
+      'Border Forts (7, 145g) project a +65% defense ring; Coastal Ports (8, 135g) launch fleets [F] and sea convoys. Attacking a realm at peace requires a symmetric War Declaration (30 / 20 / 12s countdown on Squire / Lord / Sovereign) unless counter-attacking; neutral land needs none. Open Statecraft Council (C) → Diplomacy for Pacts (max 3, 20s expiry notice, 30s betrayal warning + 30s grace), Military Alliances (70 Inf, Relations ≥ +40, max 2, automatic defensive entry, 40 Inf offensive Call to Arms), Casus Belli Claims, or White Peace (120s truce).',
+    keyFormula: 'Declare 30/20/12s · Pact Cap 3 · Alliance 70 Inf (Cap 2) · Call Ally 40 Inf · Truce 120s',
     proTip:
-      'Signing a Trade Charter lets your Towns and Ports run profitable cross-border caravans and sea convoys without committing to a full non-aggression Pact.',
+      'Fabricate a Claim (30 Inf) before declaring war to waive the -10 global Relations and Realm Reputation penalty and gain +10% assault force.',
   },
   {
     id: 'seasons-stability',
@@ -90,12 +90,12 @@ export const HOW_TO_PLAY_RULES: RuleCard[] = [
   {
     id: 'statecraft-legacies',
     index: '08',
-    title: 'Tech Tree, Civic Tree, Policies & Grand Legacy Victory',
+    title: 'War Exhaustion, Coalitions, Statecraft & Stage Reputation',
     summary:
-      'Press C to open the Imperial Statecraft Council. Science unlocks 6 military/logistics Technologies (Star Fortifications, Siege Engineering, Quartermaster Logistics, Standing Armies); Culture unlocks 6 Civics, up to 4 slottable Social Policy Cards, and higher Settlement Limits. Respond to periodic Royal Dispatches and complete 3 of 4 Legacy Paths + 45% land for a Grand Imperial Legacy Victory (alternative to 75% Military Domination).',
-    keyFormula: 'Victory: 75% Land Domination OR 3/4 Legacy Paths + 45% Theater Land',
+      'Press C to open the Imperial Statecraft Council for Techs, Civics, Policies, Diplomacy, and Legacy Paths. Prolonged wars build War Exhaustion until rivals offer or accept status-quo White Peace (120s truce). Rapid conquest and aggressive wars generate threat, prompting rival neighbors to form announced Coalitions that coordinate separately declared wars. Honoring pacts and alliances raises your Realm Reputation, shaping initial relations in subsequent campaign stages.',
+    keyFormula: 'Victory: 75% Land OR 3/4 Legacy Paths + 45% Land · White Peace keeps current borders',
     proTip:
-      'Each completed Legacy Path also grants a permanent Golden Age empire bonus for the rest of the campaign.',
+      'Keep your Realm Reputation positive and maintain at least one defensive Alliance so ambitious Expansionist or Coalition rivals think twice before declaring war.',
   },
 ];
 
@@ -133,11 +133,11 @@ export const CROWNAGE_UPGRADES: UpgradeComparison[] = [
   {
     id: 'vector-real-maps',
     category: 'Quality of Life',
-    title: 'True Vector Cartography on 6 Real-World Theaters',
+    title: 'True Vector Cartography on 16 Real-World Theaters',
     crownageFriction:
       'Blocky pixel-raster maps blur when zoomed into tight straits and islands, reducing readability during precise coastal landings.',
     atlasSolution:
-      'Projects fast Natural Earth 1:50m real-world vector coastlines across 6 theaters (Iberian Strait, Japan, Korean Peninsula, Italian Peninsula, Great Britain, Aegean Basin) scaled for 14-realm grand campaigns with real rivers, mountain ranges, and strategic Economic Landmarks.',
+      'Projects fast Natural Earth 1:50m real-world vector coastlines across 4 expanding campaign stages (6 Regional theaters, 6 Continental maps, 3 Hi-Res Super-Regions, and the Ultra-Res World Stage) scaled with real rivers, mountain ranges, and strategic Economic Landmarks.',
     impact: 'Razor-sharp map legibility at any zoom level on authentic geographic chokepoints.',
   },
   {
@@ -153,12 +153,12 @@ export const CROWNAGE_UPGRADES: UpgradeComparison[] = [
   {
     id: 'pact-timers',
     category: 'Quality of Life',
-    title: 'Influence Diplomacy, Trade Charters & Casus Belli',
+    title: 'Telegraphed Declarations, Alliances, Coalitions & N×N Diplomacy',
     crownageFriction:
-      'Binary war-or-truce diplomacy leaves little room for soft power, covert disruption, or trade partnerships.',
+      'Unannounced surprise dogpiles, opaque AI decisions, and sudden post-pact backstabs feel arbitrary without diplomacy telemetry.',
     atlasSolution:
-      'Introduces a live Diplomatic Ledger with dynamic relations (-100..+100) and Diplomatic Influence actions: Cultural Exchange, Trade Charters, Formal Pacts, Fabricated Claims, and Inciting Unrest.',
-    impact: 'Transforms diplomacy into an active grand-strategy lever alongside military operations.',
+      'Tracks an N×N relations & war/truce ledger across every realm: symmetric War Declarations with 30/20/12s countdowns, 30s betrayal & 20s pact-expiry notices with 30s grace, defensive Military Alliances, War Exhaustion White Peace, threat Coalitions, and Royal Dispatches revealing AI intents.',
+    impact: 'Every hostile move is telegraphed cleanly while diplomacy genuinely buys deterrence and allies.',
   },
   {
     id: 'civ-grand-simulation',

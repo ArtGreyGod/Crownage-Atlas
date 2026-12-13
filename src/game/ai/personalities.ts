@@ -1,0 +1,116 @@
+import type { AIPersonality } from '../types';
+import type { PersonalityWeights } from './types';
+
+export const PERSONALITY_EQUILIBRIUM: Record<AIPersonality, number> = {
+  Expansionist: -14,
+  Fortifier: 4,
+  Corsair: -4,
+  Diplomat: 24,
+};
+
+export const PERSONALITY_WEIGHTS: Record<AIPersonality, PersonalityWeights> = {
+  Expansionist: {
+    warAggression: 1.32,
+    opportunism: 1.35,
+    greed: 1.25,
+    defenseRespect: 0.72,
+    relationWeight: 0.85,
+    fortPriority: 0.65,
+    garrisonPriority: 0.75,
+    portPriority: 0.7,
+    defensivePosture: 0.7,
+    coastRaidBias: 0.5,
+    canBetray: true,
+    betrayalThreshold: 0, // Betrays if relation < 0 (or active grudge)
+    warExhaustionTolerance: 78,
+    allianceDesire: 0.45,
+    defensiveAllianceBias: 0.55,
+    coalitionOrganizeBias: 0.4,
+    claimBeforeWarChance: 0.75,
+    targetCommitSec: 80,
+    maxForts: 2,
+    maxGarrisons: 2,
+    maxPorts: 2,
+    fleetLaunchChance: 0.14,
+    preferredUnitMix: ['VANGUARD', 'CAVALRY', 'SIEGE'],
+  },
+  Fortifier: {
+    warAggression: 0.58,
+    opportunism: 0.8,
+    greed: 0.7,
+    defenseRespect: 1.5,
+    relationWeight: 1.15,
+    fortPriority: 1.65,
+    garrisonPriority: 1.6,
+    portPriority: 0.55,
+    defensivePosture: 1.6,
+    coastRaidBias: 0.3,
+    canBetray: true,
+    betrayalThreshold: -45, // Only betrays under deep hatred/grudge
+    warExhaustionTolerance: 42, // Makes peace quickly
+    allianceDesire: 1.1,
+    defensiveAllianceBias: 1.6,
+    coalitionOrganizeBias: 0.85,
+    claimBeforeWarChance: 0.35,
+    targetCommitSec: 55,
+    maxForts: 4,
+    maxGarrisons: 4,
+    maxPorts: 2,
+    fleetLaunchChance: 0.1,
+    preferredUnitMix: ['VANGUARD', 'SIEGE', 'VANGUARD'],
+  },
+  Corsair: {
+    warAggression: 1.05,
+    opportunism: 1.22,
+    greed: 1.15,
+    defenseRespect: 1.05,
+    relationWeight: 0.9,
+    fortPriority: 0.55,
+    garrisonPriority: 0.7,
+    portPriority: 1.65,
+    defensivePosture: 0.9,
+    coastRaidBias: 1.75,
+    canBetray: true,
+    betrayalThreshold: -25,
+    warExhaustionTolerance: 46, // Short raiding wars
+    allianceDesire: 0.55,
+    defensiveAllianceBias: 0.7,
+    coalitionOrganizeBias: 0.5,
+    claimBeforeWarChance: 0.4,
+    targetCommitSec: 50,
+    maxForts: 2,
+    maxGarrisons: 2,
+    maxPorts: 3,
+    fleetLaunchChance: 0.36,
+    preferredUnitMix: ['CAVALRY', 'CAVALRY', 'VANGUARD'],
+  },
+  Diplomat: {
+    warAggression: 0.42, // Rarely initiates unprovoked wars
+    opportunism: 0.68,
+    greed: 0.55,
+    defenseRespect: 1.25,
+    relationWeight: 1.65,
+    fortPriority: 1.0,
+    garrisonPriority: 1.05,
+    portPriority: 0.9,
+    defensivePosture: 1.25,
+    coastRaidBias: 0.4,
+    canBetray: false, // Hard rule: Diplomat never betrays
+    betrayalThreshold: -101,
+    warExhaustionTolerance: 54,
+    allianceDesire: 1.75,
+    defensiveAllianceBias: 1.5,
+    coalitionOrganizeBias: 1.75,
+    claimBeforeWarChance: 0.55,
+    targetCommitSec: 65,
+    maxForts: 2,
+    maxGarrisons: 2,
+    maxPorts: 2,
+    fleetLaunchChance: 0.14,
+    preferredUnitMix: ['VANGUARD', 'CAVALRY', 'SIEGE'],
+  },
+};
+
+export function getPersonalityWeights(personality: AIPersonality): PersonalityWeights {
+  return PERSONALITY_WEIGHTS[personality];
+}

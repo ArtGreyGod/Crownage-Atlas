@@ -197,7 +197,105 @@ export type DiplomacyActionType =
   | 'TRADE_CHARTER'
   | 'FORMAL_PACT'
   | 'FABRICATE_CLAIM'
-  | 'INCITE_UNREST';
+  | 'INCITE_UNREST'
+  | 'DECLARE_WAR'
+  | 'SUE_FOR_PEACE'
+  | 'FORM_ALLIANCE'
+  | 'BREAK_ALLIANCE'
+  | 'CALL_ALLY_OFFENSIVE'
+  | 'RENEW_PACT';
+
+export type DiplomaticRelationState = 'PEACE' | 'DECLARED' | 'WAR' | 'TRUCE';
+
+export interface DiplomaticPairState {
+  realmA: number;
+  realmB: number;
+  state: DiplomaticRelationState;
+  declaredByRealmId: number | null;
+  countdownSec: number;
+  truceRemainingSec: number;
+  truceReason: 'PEACE' | 'PACT_ENDED' | null;
+  warDurationSec: number;
+  warExhaustionA: number;
+  warExhaustionB: number;
+  hadClaimOnDeclare: boolean;
+  peaceOfferFromId: number | null;
+  peaceOfferCooldownSec: number;
+}
+
+export interface QueuedAttackOrder {
+  attackerId: number;
+  targetRealmId: number;
+  targetX: number;
+  targetY: number;
+  allocationPct: number;
+  isFocused: boolean;
+}
+
+export type GrudgeReason =
+  | 'CLAIM'
+  | 'BETRAYAL'
+  | 'UNPROVOKED_WAR'
+  | 'CONQUEST'
+  | 'UNREST'
+  | 'BORDER_MASSING';
+
+export interface GrudgeEntry {
+  fromRealmId: number;
+  againstRealmId: number;
+  reason: GrudgeReason;
+  severity: number;
+  remainingSec: number;
+}
+
+export interface DiplomaticAlliance {
+  id: number;
+  realmA: number;
+  realmB: number;
+  status: PactStatus;
+  breakCountdown: number;
+  brokenByRealmId: number | null;
+  formedAtSec: number;
+}
+
+export interface Coalition {
+  id: number;
+  targetRealmId: number;
+  leaderRealmId: number;
+  memberRealmIds: number[];
+  formedAtSec: number;
+  threatScore: number;
+  announced: boolean;
+}
+
+export type DiplomacyLogCategory = 'WAR' | 'PEACE' | 'PACT' | 'ALLIANCE' | 'COALITION' | 'CLAIM';
+
+export interface DiplomacyLogEntry {
+  id: number;
+  yearLabel: string;
+  elapsedSec: number;
+  category: DiplomacyLogCategory;
+  text: string;
+  involvedRealmIds: number[];
+}
+
+export interface DiplomaticDispatchChoice {
+  id: string;
+  label: string;
+  effectText: string;
+}
+
+export interface DiplomaticDispatch {
+  uid: number;
+  kind: 'PEACE_OFFER' | 'PACT_RENEW' | 'AI_WARNING' | 'COALITION_ALERT' | 'CLAIM_WARNING';
+  sourceRealmId: number;
+  targetRealmId: number;
+  title: string;
+  subtitle: string;
+  body: string;
+  yearLabel: string;
+  choices: DiplomaticDispatchChoice[];
+}
 
 export interface NarrativeEventChoice {
   id: string;
@@ -243,9 +341,23 @@ export interface DiplomaticLedgerEntry {
   relationLabel: 'Allied' | 'Cordial' | 'Neutral' | 'Wary' | 'Hostile';
   hasPact: boolean;
   pactBreaking: boolean;
+  hasAlliance: boolean;
+  allianceBreaking: boolean;
   hasTradeCharter: boolean;
   hasClaim: boolean;
+  hasClaimOnPlayer: boolean;
   bordersPlayer: boolean;
+  diplomaticState: DiplomaticRelationState;
+  declaredById: number | null;
+  declareCountdownSec: number;
+  truceRemainingSec: number;
+  truceReason: 'PEACE' | 'PACT_ENDED' | null;
+  warExhaustion: number;
+  inCoalitionAgainstPlayer: boolean;
+  inSameCoalition: boolean;
+  callableWarEnemyIds: number[];
+  intentNote?: string;
+  grudgeNote?: string;
 }
 
 export interface ResourceNode {
@@ -344,7 +456,12 @@ export type OddsVerdict =
   | 'SUICIDAL'
   | 'UNCLAIMED'
   | 'ALLY_PACT'
-  | 'PACT_BREAKING';
+  | 'PACT_BREAKING'
+  | 'PEACE_CONFIRM'
+  | 'WAR_DECLARED'
+  | 'TRUCE'
+  | 'ALLIANCE'
+  | 'COALITION';
 
 export type AIPersonality = 'Expansionist' | 'Fortifier' | 'Corsair' | 'Diplomat';
 
@@ -388,7 +505,7 @@ export interface SaveSlotSummary {
 }
 
 export interface CampaignSaveData {
-  version: 1;
+  version: 1 | 2;
   slotId: string;
   slotName: string;
   isAutoSave: boolean;
@@ -421,6 +538,32 @@ export interface CampaignSaveData {
   usedEventIds: string[];
   completedLegacies: LegacyPathId[];
   milestones: TutorialMilestones;
+  // v2 diplomatic & AI state
+  diplomaticPairs?: DiplomaticPairState[];
+  relations?: Array<[string, number]>;
+  claims?: Array<[string, number]>;
+  grudges?: GrudgeEntry[];
+  alliances?: DiplomaticAlliance[];
+  coalitions?: Coalition[];
+  aiMemory?: Array<[number, {
+    realmId: number;
+    committedTargetId: number | null;
+    commitExpiresAtSec: number;
+    posture: string;
+    intentFocusX: number | null;
+    intentFocusY: number | null;
+    intentSummary: string;
+    lastWarnedTargetId: number | null;
+    lastWarningAtSec: number;
+  }]>;
+  playerReputation?: number;
+  diplomacyLog?: DiplomacyLogEntry[];
+  queuedOrders?: QueuedAttackOrder[];
+  diplomaticDispatchQueue?: DiplomaticDispatch[];
+  recentConqueredTiles?: Array<[number, number]>;
+  coalitionCooldownUntil?: Array<[number, number]>;
+  stageElapsedSec?: number;
+  currentLandPct?: number;
 }
 
 export interface DifficultyConfig {
@@ -435,6 +578,7 @@ export interface DifficultyConfig {
   playerGrowthBonus: number;
   aiDogpileLimit: number;
   earlyGraceSec: number;
+  warDeclareCountdownSec: number;
 }
 
 export interface FactionColor {
@@ -622,6 +766,7 @@ export interface DiplomaticPact {
   remainingSec: number;
   breakCountdown: number;
   brokenByRealmId: number | null;
+  expiryNoticed?: boolean;
 }
 
 export interface FloatingCallout {
@@ -667,6 +812,13 @@ export interface BattleOddsPreview {
   borderContactCount: number;
   canRaidCaravan: boolean;
   pactWarningText?: string;
+  diplomaticState?: DiplomaticRelationState;
+  warDeclareCountdownSec?: number;
+  truceRemainingSec?: number;
+  hasClaim?: boolean;
+  isAllied?: boolean;
+  aiIntentNote?: string;
+  grudgeNote?: string;
 }
 
 export interface FoundingPreview {
@@ -689,6 +841,24 @@ export interface TutorialMilestones {
   builtTown: boolean;
   builtFortOrPort: boolean;
   checkedOddsOrPact: boolean;
+  declaredWar: boolean;
+  suedForPeace: boolean;
+}
+
+export interface PendingWarConfirmation {
+  targetRealmId: number;
+  targetName: string;
+  countdownSec: number;
+  hasClaim: boolean;
+  isTruceBreak: boolean;
+  truceRemainingSec: number;
+  defendingAllyNames: string[];
+  queuedOrder: {
+    targetX: number;
+    targetY: number;
+    allocationPct: number;
+    isFocused: boolean;
+  } | null;
 }
 
 export interface HudSnapshot {
@@ -794,6 +964,11 @@ export interface HudSnapshot {
   legacyPaths: LegacyPathStatus[];
   completedLegacyCount: number;
   diplomacy: DiplomaticLedgerEntry[];
+  playerReputation: number;
+  pactsCount: number;
+  alliancesCount: number;
+  diplomacyLog: DiplomacyLogEntry[];
+  diplomaticDispatch: DiplomaticDispatch | null;
   activeEvent: ActiveNarrativeEvent | null;
   victoryReason: string | null;
   crownLeader: {
@@ -812,6 +987,9 @@ export interface HudSnapshot {
     isPlayer: boolean;
     hasPactWithPlayer: boolean;
     pactBreaking: boolean;
+    hasAllianceWithPlayer: boolean;
+    atWarWithPlayer: boolean;
+    declaringOnPlayer: boolean;
   }>;
   pacts: Array<{
     id: number;
@@ -822,6 +1000,35 @@ export interface HudSnapshot {
     remainingSec: number;
     breakCountdown: number;
     brokenByOther: boolean;
+    expiringSoon: boolean;
+  }>;
+  alliances: Array<{
+    id: number;
+    otherId: number;
+    otherName: string;
+    otherColor: string;
+    status: PactStatus;
+    breakCountdown: number;
+    brokenByOther: boolean;
+  }>;
+  wars: Array<{
+    otherId: number;
+    otherName: string;
+    otherColor: string;
+    state: 'DECLARED' | 'WAR';
+    declaredByPlayer: boolean;
+    countdownSec: number;
+    warExhaustion: number;
+    enemyWarExhaustion: number;
+    warDurationSec: number;
+  }>;
+  coalitions: Array<{
+    id: number;
+    targetRealmId: number;
+    targetName: string;
+    memberIds: number[];
+    memberNames: string[];
+    threatScore: number;
   }>;
   selectedPort: {
     id: number;
@@ -884,6 +1091,20 @@ export interface HudSnapshot {
     id: number;
   } | null;
   aliveRealmsCount: number;
+  godModeFlags: {
+    infiniteGold: boolean;
+    infiniteTroops: boolean;
+    instantCooldowns: boolean;
+    forceAcceptPacts: boolean;
+  };
+  effectiveCosts: {
+    TOWN: number;
+    FORT: number;
+    PORT: number;
+    FLEET: number;
+    GARRISON: number;
+    OUTPOST: number;
+  };
 }
 
 export const GRID_W = 200;
@@ -1072,7 +1293,17 @@ export const CORRIDOR_ATTACK_BONUS = 0.18; // +18% focused corridor punch
 export const MAX_CORRIDORS_PER_REALM = 4;
 
 export const PACT_DURATION_SEC = 180; // 3-minute diplomatic pact for grand campaigns
-export const PACT_BREAK_WARNING_SEC = 12;
+export const PACT_BREAK_WARNING_SEC = 30;
+export const PACT_EXPIRY_NOTICE_SEC = 20;
+export const PACT_END_GRACE_SEC = 30;
+export const PEACE_TRUCE_SEC = 120;
+export const MAX_PLAYER_PACTS = 3;
+export const MAX_PLAYER_ALLIANCES = 2;
+export const ALLIANCE_MIN_RELATION = 40;
+export const ALLIANCE_BREAK_RELATION = 10;
+export const ALLIANCE_BREAK_WARNING_SEC = 30;
+export const SOFT_DOGPILE_MULT = 1.6;
+export const COALITION_DOGPILE_MULT = 1.3;
 
 export const TERRAIN_INFO: Record<
   TerrainType,
@@ -1384,7 +1615,7 @@ export function getMapUnlockRequirementText(id: MapId): string | null {
   const names = meta.requiredConquests.map((reqId) => getMapMeta(reqId).name);
   if (names.length === 1) return `Conquer ${names[0]} to unlock`;
   if (names.length === 2) return `Conquer ${names[0]} or ${names[1]} to unlock`;
-  return `Conquer any Stage ${meta.stage - 1} theater to unlock`;
+  return `Conquer ${names.slice(0, -1).join(', ')}, or ${names[names.length - 1]} to unlock`;
 }
 
 export function getStageRoman(stage: CampaignStage): string {
@@ -1404,6 +1635,7 @@ export const DIFFICULTIES: DifficultyConfig[] = [
     playerGrowthBonus: 1.15,
     aiDogpileLimit: 1,
     earlyGraceSec: 32,
+    warDeclareCountdownSec: 30,
   },
   {
     id: 'lord',
@@ -1417,6 +1649,7 @@ export const DIFFICULTIES: DifficultyConfig[] = [
     playerGrowthBonus: 1.05,
     aiDogpileLimit: 2,
     earlyGraceSec: 24,
+    warDeclareCountdownSec: 20,
   },
   {
     id: 'sovereign',
@@ -1430,6 +1663,7 @@ export const DIFFICULTIES: DifficultyConfig[] = [
     playerGrowthBonus: 1.0,
     aiDogpileLimit: 2,
     earlyGraceSec: 16,
+    warDeclareCountdownSec: 12,
   },
 ];
 

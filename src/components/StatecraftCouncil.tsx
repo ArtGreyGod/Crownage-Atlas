@@ -23,9 +23,12 @@ import {
   TECH_TREE,
 } from '../data/simulationData';
 import {
+  ALLIANCE_MIN_RELATION,
   CivicId,
   DiplomacyActionType,
   HudSnapshot,
+  MAX_PLAYER_ALLIANCES,
+  MAX_PLAYER_PACTS,
   PolicyId,
   TechId,
 } from '../game/types';
@@ -42,6 +45,9 @@ interface StatecraftCouncilProps {
   onSelectCivic: (id: CivicId) => void;
   onTogglePolicy: (id: PolicyId) => void;
   onDiplomacyAction: (realmId: number, action: DiplomacyActionType) => void;
+  onRequestDeclareWar: (realmId: number) => void;
+  onBreakPact: (pactId: number) => void;
+  onCallAllyOffensive: (allyId: number, enemyId: number) => void;
 }
 
 const STABILITY_STYLES: Record<
@@ -85,7 +91,7 @@ const RELATION_STYLE: Record<
   Hostile: 'text-rose-300 border-rose-500/40 bg-rose-950/50',
 };
 
-export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
+export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = React.memo(({
   open,
   activeTab,
   onChangeTab,
@@ -95,9 +101,16 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
   onSelectCivic,
   onTogglePolicy,
   onDiplomacyAction,
+  onRequestDeclareWar,
+  onBreakPact,
+  onCallAllyOffensive,
 }) => {
   if (!open || !hud.player) return null;
   const p = hud.player;
+  const freeInf = hud.godModeFlags.infiniteGold;
+  const forceAccept = hud.godModeFlags.forceAcceptPacts;
+  const activeWars = hud.wars.filter((w) => w.state === 'WAR');
+  const pactByOtherId = new Map(hud.pacts.map((pk) => [pk.otherId, pk]));
   const stabStyle = STABILITY_STYLES[p.stabilityTier];
   const openPolicySlots = Math.max(0, p.policySlots - p.activePolicies.length);
 
@@ -442,7 +455,7 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
                   <p className="text-xs text-slate-400 leading-snug">
                     {p.overSettlementCap > 0
                       ? `Exceeding Settlement Limit drains -${(p.overSettlementCap * 0.52).toFixed(2)} Stability/s. Adopt Civics or slot Crown Administration to raise your cap.`
-                      : 'Expand your Settlement Limit through Civics (Feudal Charters, Provincial Estates) and Social Policies.'}
+                      : 'Expand your Settlement Limit through Civics (Feudal Charters, Provincial Estates, Sovereign Code) and Social Policies.'}
                   </p>
                 </div>
               </div>
@@ -517,12 +530,52 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
                 <div className="text-xs text-slate-300">
-                  Spend <span className="text-amber-300 font-semibold">Diplomatic Influence</span> to open Trade Charters, share Science/Culture, ratify Pacts, fabricate Casus Belli Claims, or destabilize rivals.
+                  Manage <span className="text-amber-300 font-semibold">Declarations, Alliances, Pacts &amp; Casus Belli</span>. Relations &amp; Reputation carry across campaign stages.
                 </div>
-                <div className="text-xs font-mono font-semibold text-amber-300 px-2.5 py-1 rounded border border-amber-500/35 bg-amber-950/40">
-                  Influence: {p.influence} (+{p.influencePerSec.toFixed(1)}/s)
+                <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                  <div
+                    className={`px-2 py-1 rounded border ${
+                      hud.playerReputation >= 0
+                        ? 'border-sky-500/35 bg-sky-950/40 text-sky-200'
+                        : 'border-rose-500/40 bg-rose-950/40 text-rose-200'
+                    }`}
+                  >
+                    Reputation: {hud.playerReputation > 0 ? '+' : ''}
+                    {hud.playerReputation}
+                  </div>
+                  <div className="px-2 py-1 rounded border border-emerald-500/35 bg-emerald-950/40 text-emerald-200">
+                    Pacts: {hud.pactsCount}/{MAX_PLAYER_PACTS}
+                  </div>
+                  <div className="px-2 py-1 rounded border border-teal-500/35 bg-teal-950/40 text-teal-200">
+                    Alliances: {hud.alliancesCount}/{MAX_PLAYER_ALLIANCES}
+                  </div>
+                  <div className="font-semibold text-amber-300 px-2.5 py-1 rounded border border-amber-500/35 bg-amber-950/40">
+                    Influence: {p.influence} (+{p.influencePerSec.toFixed(1)}/s)
+                  </div>
                 </div>
               </div>
+
+              {hud.coalitions.length > 0 && (
+                <div className="space-y-1.5">
+                  {hud.coalitions.map((coal) => (
+                    <div
+                      key={coal.id}
+                      className={`px-3 py-2 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                        coal.targetRealmId === 1
+                          ? 'border-red-500/50 bg-red-950/40 text-red-200'
+                          : 'border-amber-500/40 bg-amber-950/30 text-amber-200'
+                      }`}
+                    >
+                      <span className="font-semibold">
+                        Coalition vs {coal.targetName} (Threat {coal.threatScore})
+                      </span>
+                      <span className="text-slate-300">
+                        Members: {coal.memberNames.join(', ')}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               {hud.diplomacy.length === 0 ? (
                 <div className="py-10 text-center text-sm text-slate-400">
@@ -531,14 +584,56 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
               ) : (
                 <div className="space-y-2.5">
                   {hud.diplomacy.map((entry) => {
-                    const canExchange = p.influence >= DIPLOMACY_ACTION_COSTS.CULTURAL_EXCHANGE;
+                    const activePactObj = pactByOtherId.get(entry.realmId);
+                    const isAtWar = entry.diplomaticState === 'WAR';
+                    const isDeclared = entry.diplomaticState === 'DECLARED';
+                    const isTruce = entry.diplomaticState === 'TRUCE';
+                    const isBlockedFromWar =
+                      entry.hasPact ||
+                      entry.pactBreaking ||
+                      entry.hasAlliance ||
+                      entry.allianceBreaking ||
+                      entry.inSameCoalition ||
+                      isAtWar ||
+                      isDeclared ||
+                      (isTruce && entry.truceReason === 'PACT_ENDED');
+
+                    const canExchange =
+                      !isAtWar &&
+                      !isDeclared &&
+                      (freeInf || p.influence >= DIPLOMACY_ACTION_COSTS.CULTURAL_EXCHANGE);
                     const canCharter =
-                      p.influence >= DIPLOMACY_ACTION_COSTS.TRADE_CHARTER && !entry.hasTradeCharter;
+                      !isAtWar &&
+                      !isDeclared &&
+                      !entry.hasTradeCharter &&
+                      (freeInf || p.influence >= DIPLOMACY_ACTION_COSTS.TRADE_CHARTER);
                     const canPact =
-                      p.influence >= DIPLOMACY_ACTION_COSTS.FORMAL_PACT && !entry.hasPact;
+                      (freeInf || p.influence >= DIPLOMACY_ACTION_COSTS.FORMAL_PACT) &&
+                      !entry.hasPact &&
+                      !entry.pactBreaking &&
+                      !entry.hasAlliance &&
+                      !entry.allianceBreaking &&
+                      !isAtWar &&
+                      !isDeclared &&
+                      hud.pactsCount < MAX_PLAYER_PACTS;
+                    const canAlliance =
+                      (freeInf || p.influence >= DIPLOMACY_ACTION_COSTS.FORM_ALLIANCE) &&
+                      !entry.hasAlliance &&
+                      !entry.allianceBreaking &&
+                      !isAtWar &&
+                      !isDeclared &&
+                      (entry.relation >= ALLIANCE_MIN_RELATION || forceAccept) &&
+                      hud.alliancesCount < MAX_PLAYER_ALLIANCES;
                     const canClaim =
-                      p.influence >= DIPLOMACY_ACTION_COSTS.FABRICATE_CLAIM && !entry.hasClaim;
-                    const canUnrest = p.influence >= DIPLOMACY_ACTION_COSTS.INCITE_UNREST;
+                      (freeInf || p.influence >= DIPLOMACY_ACTION_COSTS.FABRICATE_CLAIM) &&
+                      !entry.hasClaim;
+                    const canUnrest =
+                      freeInf || p.influence >= DIPLOMACY_ACTION_COSTS.INCITE_UNREST;
+                    const canCallAlly =
+                      freeInf || p.influence >= DIPLOMACY_ACTION_COSTS.CALL_ALLY_OFFENSIVE;
+                    const callableWars = activeWars.filter((w) =>
+                      entry.callableWarEnemyIds.includes(w.otherId)
+                    );
 
                     return (
                       <div
@@ -546,7 +641,7 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
                         className="p-3.5 rounded-lg border border-slate-800 bg-slate-900/75 space-y-2.5"
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2.5">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span
                               className="w-3 h-3 rounded-sm shrink-0"
                               style={{ backgroundColor: entry.color }}
@@ -557,6 +652,32 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
                             <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
                               {entry.personality}
                             </span>
+                            {isAtWar && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-red-950/80 text-red-300 border border-red-500/50">
+                                AT WAR · Exh {entry.warExhaustion}%
+                              </span>
+                            )}
+                            {isDeclared && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-950/80 text-amber-300 border border-amber-500/50">
+                                WAR IN {Math.ceil(entry.declareCountdownSec)}s
+                              </span>
+                            )}
+                            {isTruce && (
+                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-950/70 text-sky-300 border border-sky-500/35">
+                                {entry.truceReason === 'PACT_ENDED' ? 'PACT GRACE' : 'TRUCE'}{' '}
+                                {Math.ceil(entry.truceRemainingSec)}s
+                              </span>
+                            )}
+                            {entry.hasAlliance && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-950/80 text-emerald-200 border border-emerald-400/60">
+                                ALLY
+                              </span>
+                            )}
+                            {entry.allianceBreaking && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-red-950/80 text-red-300 border border-red-500/50">
+                                ALLY BREAKING
+                              </span>
+                            )}
                             {entry.bordersPlayer && (
                               <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-950/70 text-sky-300 border border-sky-500/30">
                                 Neighbor
@@ -567,6 +688,11 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
                                 Pact
                               </span>
                             )}
+                            {entry.pactBreaking && (
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-950/70 text-red-300 border border-red-500/40">
+                                Pact Breaking
+                              </span>
+                            )}
                             {entry.hasTradeCharter && (
                               <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-500/40">
                                 Trade Charter
@@ -575,6 +701,16 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
                             {entry.hasClaim && (
                               <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-rose-950/70 text-rose-300 border border-rose-500/40">
                                 Casus Belli
+                              </span>
+                            )}
+                            {entry.hasClaimOnPlayer && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-orange-950/80 text-orange-300 border border-orange-500/50">
+                                CLAIM ON YOU
+                              </span>
+                            )}
+                            {entry.inCoalitionAgainstPlayer && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-red-950/80 text-red-300 border border-red-500/50">
+                                COALITION
                               </span>
                             )}
                           </div>
@@ -591,7 +727,56 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
                           </div>
                         </div>
 
+                        {(entry.intentNote || entry.grudgeNote) && (
+                          <div className="flex flex-wrap gap-3 text-[11px]">
+                            {entry.intentNote && (
+                              <span className="text-sky-300">{entry.intentNote}</span>
+                            )}
+                            {entry.grudgeNote && (
+                              <span className="text-rose-300">{entry.grudgeNote}</span>
+                            )}
+                          </div>
+                        )}
+
                         <div className="flex flex-wrap gap-1.5">
+                          {isAtWar && (
+                            <button
+                              onClick={() => onDiplomacyAction(entry.realmId, 'SUE_FOR_PEACE')}
+                              className="px-2.5 py-1 rounded text-[11px] font-semibold border border-sky-400/50 bg-sky-950/50 text-sky-200 hover:bg-sky-900/60 cursor-pointer"
+                              title="Propose status-quo White Peace followed by a 120s Truce"
+                            >
+                              Sue for Peace (Free)
+                            </button>
+                          )}
+                          {!isBlockedFromWar && (
+                            <button
+                              onClick={() => onRequestDeclareWar(entry.realmId)}
+                              className="px-2.5 py-1 rounded text-[11px] font-semibold border border-red-500/50 bg-red-950/45 text-red-200 hover:bg-red-900/55 cursor-pointer"
+                              title="Declare war with normal countdown (no Claim costs -10 global Relations & Reputation)"
+                            >
+                              Declare War (Free)
+                            </button>
+                          )}
+                          {entry.hasPact && activePactObj && (
+                            <>
+                              {activePactObj.expiringSoon && (
+                                <button
+                                  onClick={() => onDiplomacyAction(entry.realmId, 'RENEW_PACT')}
+                                  className="px-2.5 py-1 rounded text-[11px] font-semibold border border-emerald-400/55 bg-emerald-950/55 text-emerald-200 hover:bg-emerald-900/60 cursor-pointer"
+                                  title="Extend this expiring Pact by 3 minutes (+10 Relations)"
+                                >
+                                  Renew Pact (Free)
+                                </button>
+                              )}
+                              <button
+                                onClick={() => onBreakPact(activePactObj.id)}
+                                className="px-2.5 py-1 rounded text-[11px] font-medium border border-red-500/40 bg-red-950/40 text-red-200 hover:bg-red-900/50 cursor-pointer"
+                                title="Issue break notice on this Non-Aggression Pact"
+                              >
+                                Break Pact
+                              </button>
+                            </>
+                          )}
                           <button
                             disabled={!canExchange}
                             onClick={() => onDiplomacyAction(entry.realmId, 'CULTURAL_EXCHANGE')}
@@ -612,15 +797,46 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
                             disabled={!canPact}
                             onClick={() => onDiplomacyAction(entry.realmId, 'FORMAL_PACT')}
                             className="px-2.5 py-1 rounded text-[11px] font-medium border border-emerald-500/35 bg-emerald-950/40 text-emerald-200 hover:bg-emerald-900/50 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                            title="Non-aggression treaty & allied trade bonus"
+                            title={`Non-aggression treaty & +40% trade bonus (max ${MAX_PLAYER_PACTS} Pacts)`}
                           >
                             Formal Pact · {DIPLOMACY_ACTION_COSTS.FORMAL_PACT} Inf
                           </button>
+                          {!entry.hasAlliance ? (
+                            <button
+                              disabled={!canAlliance}
+                              onClick={() => onDiplomacyAction(entry.realmId, 'FORM_ALLIANCE')}
+                              className="px-2.5 py-1 rounded text-[11px] font-medium border border-teal-500/40 bg-teal-950/40 text-teal-200 hover:bg-teal-900/50 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                              title={`Mutual defense Alliance (requires Relations ≥ +${ALLIANCE_MIN_RELATION}, max ${MAX_PLAYER_ALLIANCES})`}
+                            >
+                              Alliance · {DIPLOMACY_ACTION_COSTS.FORM_ALLIANCE} Inf
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                onClick={() => onDiplomacyAction(entry.realmId, 'BREAK_ALLIANCE')}
+                                className="px-2.5 py-1 rounded text-[11px] font-medium border border-red-500/40 bg-red-950/40 text-red-200 hover:bg-red-900/50 cursor-pointer"
+                                title="Issue break notice on this Military Alliance"
+                              >
+                                Break Alliance
+                              </button>
+                              {callableWars.map((w) => (
+                                <button
+                                  key={`cta-${entry.realmId}-${w.otherId}`}
+                                  disabled={!canCallAlly}
+                                  onClick={() => onCallAllyOffensive(entry.realmId, w.otherId)}
+                                  className="px-2.5 py-1 rounded text-[11px] font-medium border border-amber-500/45 bg-amber-950/45 text-amber-200 hover:bg-amber-900/55 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                                  title={`Ask ally to join offensive war against ${w.otherName} (normal countdown)`}
+                                >
+                                  Call vs {w.otherName} · {DIPLOMACY_ACTION_COSTS.CALL_ALLY_OFFENSIVE} Inf
+                                </button>
+                              ))}
+                            </>
+                          )}
                           <button
                             disabled={!canClaim}
                             onClick={() => onDiplomacyAction(entry.realmId, 'FABRICATE_CLAIM')}
                             className="px-2.5 py-1 rounded text-[11px] font-medium border border-orange-500/35 bg-orange-950/40 text-orange-200 hover:bg-orange-900/50 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                            title="+10% attack force & -50% War Weariness against this realm"
+                            title="+10% attack force & waives claimless war penalty against this realm"
                           >
                             Fabricate Claim · {DIPLOMACY_ACTION_COSTS.FABRICATE_CLAIM} Inf
                           </button>
@@ -636,6 +852,40 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
                       </div>
                     );
                   })}
+                </div>
+              )}
+
+              {hud.diplomacyLog.length > 0 && (
+                <div className="mt-4 pt-3 border-t border-slate-800 space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-300">
+                    <ScrollText className="w-3.5 h-3.5 text-amber-400" />
+                    <span>World Diplomacy Chronicle</span>
+                  </div>
+                  <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+                    {hud.diplomacyLog.slice(0, 25).map((log) => (
+                      <div
+                        key={log.id}
+                        className="text-[11px] font-mono flex items-start gap-2 text-slate-300"
+                      >
+                        <span className="text-slate-500 shrink-0">
+                          {log.yearLabel} ({Math.floor(log.elapsedSec)}s)
+                        </span>
+                        <span
+                          className={
+                            log.category === 'WAR' || log.category === 'COALITION'
+                              ? 'text-red-300'
+                              : log.category === 'ALLIANCE' || log.category === 'PACT'
+                                ? 'text-emerald-300'
+                                : log.category === 'PEACE'
+                                  ? 'text-sky-300'
+                                  : 'text-amber-200'
+                          }
+                        >
+                          {log.text}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>
@@ -720,4 +970,5 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
       </div>
     </div>
   );
-};
+});
+StatecraftCouncil.displayName = 'StatecraftCouncil';

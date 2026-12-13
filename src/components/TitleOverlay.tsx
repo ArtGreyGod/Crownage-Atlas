@@ -54,7 +54,14 @@ interface TitleOverlayProps {
   onToggleVault: () => void;
 }
 
-export const TitleOverlay: React.FC<TitleOverlayProps> = ({
+const STAGE_GROUPS: Record<CampaignStage, typeof MAPS> = {
+  1: MAPS,
+  2: EXPANSION_MAPS,
+  3: SUPER_REGION_MAPS,
+  4: WORLD_MAPS,
+};
+
+export const TitleOverlay: React.FC<TitleOverlayProps> = React.memo(({
   selectedMap,
   selectedDifficulty,
   graphicsResolution,
@@ -90,13 +97,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
   const romanGlint =
     !seal1Unlocked && crownTaps >= 5 ? (crownTaps === 5 ? 'V' : 'VI') : null;
 
-  const stageGroups: Record<CampaignStage, typeof MAPS> = {
-    1: MAPS,
-    2: EXPANSION_MAPS,
-    3: SUPER_REGION_MAPS,
-    4: WORLD_MAPS,
-  };
-  const visibleMaps = stageGroups[atlasStageTab];
+  const visibleMaps = STAGE_GROUPS[atlasStageTab];
   const selectedMapUnlocked = isMapUnlocked(selectedMap, conqueredTheaters, vaultUnlockAll);
   const selectedMapMeta = getMapMeta(selectedMap);
 
@@ -473,4 +474,5 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
       </div>
     </div>
   );
-};
+});
+TitleOverlay.displayName = 'TitleOverlay';
