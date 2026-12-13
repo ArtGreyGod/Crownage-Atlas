@@ -355,6 +355,7 @@ export interface DiplomaticLedgerEntry {
   warExhaustion: number;
   inCoalitionAgainstPlayer: boolean;
   inSameCoalition: boolean;
+  callableWarEnemyIds: number[];
   intentNote?: string;
   grudgeNote?: string;
 }
@@ -459,7 +460,8 @@ export type OddsVerdict =
   | 'PEACE_CONFIRM'
   | 'WAR_DECLARED'
   | 'TRUCE'
-  | 'ALLIANCE';
+  | 'ALLIANCE'
+  | 'COALITION';
 
 export type AIPersonality = 'Expansionist' | 'Fortifier' | 'Corsair' | 'Diplomat';
 
@@ -558,6 +560,10 @@ export interface CampaignSaveData {
   diplomacyLog?: DiplomacyLogEntry[];
   queuedOrders?: QueuedAttackOrder[];
   diplomaticDispatchQueue?: DiplomaticDispatch[];
+  recentConqueredTiles?: Array<[number, number]>;
+  coalitionCooldownUntil?: Array<[number, number]>;
+  stageElapsedSec?: number;
+  currentLandPct?: number;
 }
 
 export interface DifficultyConfig {
@@ -1085,6 +1091,20 @@ export interface HudSnapshot {
     id: number;
   } | null;
   aliveRealmsCount: number;
+  godModeFlags: {
+    infiniteGold: boolean;
+    infiniteTroops: boolean;
+    instantCooldowns: boolean;
+    forceAcceptPacts: boolean;
+  };
+  effectiveCosts: {
+    TOWN: number;
+    FORT: number;
+    PORT: number;
+    FLEET: number;
+    GARRISON: number;
+    OUTPOST: number;
+  };
 }
 
 export const GRID_W = 200;
@@ -1595,7 +1615,7 @@ export function getMapUnlockRequirementText(id: MapId): string | null {
   const names = meta.requiredConquests.map((reqId) => getMapMeta(reqId).name);
   if (names.length === 1) return `Conquer ${names[0]} to unlock`;
   if (names.length === 2) return `Conquer ${names[0]} or ${names[1]} to unlock`;
-  return `Conquer any Stage ${meta.stage - 1} theater to unlock`;
+  return `Conquer ${names.slice(0, -1).join(', ')}, or ${names[names.length - 1]} to unlock`;
 }
 
 export function getStageRoman(stage: CampaignStage): string {

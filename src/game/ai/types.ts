@@ -132,6 +132,8 @@ export interface AiWorldSnapshot {
   neutralBordersByRealm: ReadonlyMap<number, number[]>;
   rivalBordersByPair: ReadonlyMap<string, number[]>;
   ownBorderCellsByRealm: ReadonlyMap<number, AiOwnBorderCell[]>;
+  ownCoastCellsByRealm?: ReadonlyMap<number, number[]>;
+  ownLandSampleByRealm?: ReadonlyMap<number, number[]>;
   pairDefenseSummary: ReadonlyMap<string, AiCachedBorderSummary>;
   threatScores: ReadonlyMap<number, number>;
   hostileToPlayerIds: Set<number>;

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
@@ -42,7 +42,7 @@ const KONAMI_TOUCH_SEQUENCE: CipherArrow[] = [
   'RIGHT',
 ];
 
-export const GuideModal: React.FC<GuideModalProps> = ({
+export const GuideModal: React.FC<GuideModalProps> = React.memo(({
   open,
   activeTab,
   isInMatch,
@@ -62,6 +62,15 @@ export const GuideModal: React.FC<GuideModalProps> = ({
   const [cipherWord, setCipherWord] = useState('');
   const [cipherArrowStep, setCipherArrowStep] = useState(0);
   const [cipherError, setCipherError] = useState(false);
+
+  useEffect(() => {
+    if (!open || vaultUnlocked) {
+      setCipherWord('');
+      setCipherArrowStep(0);
+      setCipherError(false);
+      setErrorFlash(false);
+    }
+  }, [open, vaultUnlocked]);
 
   if (!open) return null;
 
@@ -616,4 +625,5 @@ export const GuideModal: React.FC<GuideModalProps> = ({
       </div>
     </div>
   );
-};
+});
+GuideModal.displayName = 'GuideModal';

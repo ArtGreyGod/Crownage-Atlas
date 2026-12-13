@@ -47,6 +47,27 @@ function findStrategicNavalTarget(
   rng: Rng
 ): { x: number; y: number } | null {
   const { gridW, gridH, owner, isCoast } = snapshot;
+  const maxDist = 85 * Math.max(1, gridW / 200);
+
+  // First check cached coastal cells of active WAR enemies (instant O(K) even on 360x210!)
+  if (snapshot.ownCoastCellsByRealm) {
+    for (const pair of snapshot.diplomaticPairs.values()) {
+      if (pair.state !== 'WAR') continue;
+      if (pair.realmA !== realm.id && pair.realmB !== realm.id) continue;
+      const enemyId = pair.realmA === realm.id ? pair.realmB : pair.realmA;
+      if (enemyId === 1 && snapshot.inGracePeriod) continue;
+      const enemyCoasts = snapshot.ownCoastCellsByRealm.get(enemyId);
+      if (!enemyCoasts || enemyCoasts.length === 0) continue;
+      for (let i = 0; i < Math.min(20, enemyCoasts.length); i++) {
+        const idx = enemyCoasts[rng.int(0, enemyCoasts.length)];
+        const x = idx % gridW;
+        const y = (idx / gridW) | 0;
+        const d = Math.hypot(x - portX, y - portY);
+        if (d >= 12 && d <= maxDist) return { x, y };
+      }
+    }
+  }
+
   for (let attempt = 0; attempt < 95; attempt++) {
     const x = 4 + rng.int(0, Math.max(1, gridW - 8));
     const y = 4 + rng.int(0, Math.max(1, gridH - 8));
@@ -55,13 +76,12 @@ function findStrategicNavalTarget(
     const o = owner[idx];
     if (o === realm.id) continue;
     if (o === 1 && snapshot.inGracePeriod) continue;
-    // Naval invasions against realms require an active WAR (neutral coasts are free)
     if (o > 0) {
       const pair = getSnapshotPairState(snapshot, realm.id, o);
       if (!pair || pair.state !== 'WAR') continue;
     }
     const d = Math.hypot(x - portX, y - portY);
-    if (d >= 12 && d <= 85) {
+    if (d >= 12 && d <= maxDist) {
       return { x, y };
     }
   }
@@ -169,6 +189,7 @@ export function evaluateAiTurn(
   // - AI-AI Pacts, Alliances & Coalitions
   // =========================================================================
   const threatPoint = computeThreatenedFrontPoint(snapshot, realm);
+  const assignedDefendersSet = new Set<number>();
   if (threatPoint && myRegs.length > 0 && (weights.defensivePosture >= 0.85 || snapshot.offensives.some((o) => o.targetOwnerId === realm.id))) {
     let assignedDefenders = 0;
     const maxDefenders = weights.defensivePosture >= 1.3 ? myRegs.length : Math.max(1, Math.ceil(myRegs.length * 0.6));
@@ -180,6 +201,7 @@ export function evaluateAiTurn(
         if (reg.unitClass !== 'CAVALRY' && reg.stance !== 'ENTRENCH') {
           actions.push({ type: 'ENTRENCH_REGIMENT', regimentId: reg.id });
         }
+        assignedDefendersSet.add(reg.id);
         assignedDefenders++;
       } else if (reg.targetX === null || (reg.stance !== 'ENTRENCH' && rng.chance(0.45))) {
         actions.push({
@@ -189,6 +211,7 @@ export function evaluateAiTurn(
           targetY: threatPoint.y,
           stance: 'ASSAULT',
         });
+        assignedDefendersSet.add(reg.id);
         assignedDefenders++;
       }
     }
@@ -253,26 +276,28 @@ export function evaluateAiTurn(
       if (partner && partner.alive && !partner.isPlayer) {
         const pair = getSnapshotPairState(snapshot, realm.id, partner.id);
         const isAtPeace = !pair || pair.state === 'PEACE' || pair.state === 'TRUCE';
-        const rel = getSnapshotRelation(snapshot, realm.id, partner.id);
+        const partnerRel = getSnapshotRelation(snapshot, partner.id, realm.id);
+        const proposerRel = getSnapshotRelation(snapshot, realm.id, partner.id);
         const alreadyAgreed = Boolean(
           getPactBetween(snapshot, realm.id, partner.id) ||
             getAllianceBetween(snapshot, realm.id, partner.id)
         );
-        if (isAtPeace && !alreadyAgreed && myPacts < MAX_PLAYER_PACTS && rel >= -10) {
+        if (isAtPeace && !alreadyAgreed && myPacts < MAX_PLAYER_PACTS && proposerRel >= -10) {
           const pactChance = 0.25 * weights.allianceDesire;
-          if (rng.chance(pactChance) && shouldAcceptPact(realm, partner, rel, false, false).ok) {
+          if (rng.chance(pactChance) && shouldAcceptPact(realm, partner, partnerRel, false, false).ok) {
             actions.push({ type: 'PROPOSE_PACT', targetRealmId: partner.id });
           }
         } else if (
           isAtPeace &&
           !getAllianceBetween(snapshot, realm.id, partner.id) &&
           myAlliances < MAX_PLAYER_ALLIANCES &&
-          rel >= ALLIANCE_MIN_RELATION
+          proposerRel >= ALLIANCE_MIN_RELATION &&
+          partnerRel >= ALLIANCE_MIN_RELATION
         ) {
           const allyChance = 0.35 * weights.allianceDesire + (threatPoint ? 0.25 * weights.defensiveAllianceBias : 0);
           if (
             rng.chance(allyChance) &&
-            shouldAcceptAlliance(realm, partner, rel, Boolean(threatPoint), false).ok
+            shouldAcceptAlliance(realm, partner, partnerRel, Boolean(threatPoint), false).ok
           ) {
             actions.push({ type: 'PROPOSE_ALLIANCE', targetRealmId: partner.id });
           }
@@ -318,58 +343,67 @@ export function evaluateAiTurn(
     });
   }
 
-  // Frontline Fort/Garrison vs Economic Town/Port choice using personality priorities
-  const wantsFortFirst =
+  // Priority-weighted frontline Fort/Garrison/Port vs Economic Town choice
+  const buildOptions: Array<{
+    type: 'FORT' | 'GARRISON' | 'PORT' | 'TOWN';
+    weight: number;
+    alloc?: number;
+  }> = [];
+  if (
     !snapshot.isTutorialMode &&
-    weights.fortPriority >= 1.2 &&
-    forts.length < weights.maxForts &&
-    realm.tileCount > 85 &&
     realm.gold >= STRUCTURE_COSTS.FORT &&
-    rng.chance(0.6);
-
-  if (wantsFortFirst) {
-    const spot = scoreBuildSpot(snapshot, realm, 'FORT', rng);
-    if (spot) actions.push({ type: 'BUILD_STRUCTURE', structureType: 'FORT', x: spot.x, y: spot.y });
-  } else if (
-    realm.gold >= STRUCTURE_COSTS.TOWN &&
-    towns.length < (realm.isMinor ? 2 : 5) &&
-    realm.tileCount > 60
+    forts.length < weights.maxForts &&
+    realm.tileCount > 85
   ) {
-    const spot = scoreBuildSpot(snapshot, realm, 'TOWN', rng);
-    if (spot) actions.push({ type: 'BUILD_STRUCTURE', structureType: 'TOWN', x: spot.x, y: spot.y });
-  } else if (
+    buildOptions.push({ type: 'FORT', weight: weights.fortPriority * (threatPoint ? 1.5 : 1.0) });
+  }
+  if (
     !snapshot.isTutorialMode &&
     realm.gold >= STRUCTURE_COSTS.GARRISON &&
     realm.troops > 450 &&
     garrisons.length < weights.maxGarrisons &&
     realm.tileCount > 75
   ) {
-    const spot = scoreBuildSpot(snapshot, realm, 'GARRISON', rng);
-    if (spot) {
-      actions.push({
-        type: 'BUILD_STRUCTURE',
-        structureType: 'GARRISON',
-        x: spot.x,
-        y: spot.y,
-        allocationPct: 0.24,
-      });
-    }
-  } else if (
-    !snapshot.isTutorialMode &&
-    realm.gold >= STRUCTURE_COSTS.FORT &&
-    forts.length < weights.maxForts &&
-    realm.tileCount > 95
-  ) {
-    const spot = scoreBuildSpot(snapshot, realm, 'FORT', rng);
-    if (spot) actions.push({ type: 'BUILD_STRUCTURE', structureType: 'FORT', x: spot.x, y: spot.y });
-  } else if (
+    buildOptions.push({
+      type: 'GARRISON',
+      weight: weights.garrisonPriority * (threatPoint ? 1.45 : 0.95),
+      alloc: 0.24,
+    });
+  }
+  if (
     !snapshot.isTutorialMode &&
     realm.gold >= STRUCTURE_COSTS.PORT &&
     ports.length < weights.maxPorts &&
-    realm.tileCount > 85
+    realm.tileCount > 75 &&
+    (snapshot.ownCoastCellsByRealm?.get(realm.id)?.length ?? 1) > 0
   ) {
-    const spot = scoreBuildSpot(snapshot, realm, 'PORT', rng);
-    if (spot) actions.push({ type: 'BUILD_STRUCTURE', structureType: 'PORT', x: spot.x, y: spot.y });
+    buildOptions.push({ type: 'PORT', weight: weights.portPriority * (ports.length === 0 ? 1.5 : 0.9) });
+  }
+  if (
+    realm.gold >= STRUCTURE_COSTS.TOWN &&
+    towns.length < (realm.isMinor ? 2 : 5) &&
+    realm.tileCount > 60
+  ) {
+    buildOptions.push({ type: 'TOWN', weight: Math.max(0.75, 1.35 - towns.length * 0.15) });
+  }
+
+  if (buildOptions.length > 0) {
+    buildOptions.sort((a, b) => b.weight - a.weight);
+    for (let i = 0; i < Math.min(2, buildOptions.length); i++) {
+      const opt = buildOptions[i];
+      if (i === 0 && buildOptions.length > 1 && rng.chance(0.28)) continue;
+      const spot = scoreBuildSpot(snapshot, realm, opt.type, rng);
+      if (spot) {
+        actions.push({
+          type: 'BUILD_STRUCTURE',
+          structureType: opt.type,
+          x: spot.x,
+          y: spot.y,
+          ...(opt.alloc !== undefined ? { allocationPct: opt.alloc } : {}),
+        });
+        break;
+      }
+    }
   }
 
   // Naval fleets (strictly against active WAR enemies or neutral shores)
@@ -423,6 +457,7 @@ export function evaluateAiTurn(
       memory.intentSummary = `${memory.posture === 'RAID' ? 'Raiding' : 'Attacking'} #${chosen.targetId}`;
 
       for (const reg of myRegs) {
+        if (assignedDefendersSet.has(reg.id)) continue;
         if (reg.routedTimer <= 0 && (reg.targetX === null || rng.chance(0.35))) {
           const stance =
             reg.unitClass === 'CAVALRY' || realm.personality === 'Corsair' ? 'RAID' : 'ASSAULT';
@@ -470,6 +505,7 @@ export function evaluateAiTurn(
     const px = pick % snapshot.gridW;
     const py = (pick / snapshot.gridW) | 0;
     for (const reg of myRegs) {
+      if (assignedDefendersSet.has(reg.id)) continue;
       if (reg.targetX === null && reg.routedTimer <= 0 && rng.chance(0.55)) {
         actions.push({ type: 'ORDER_REGIMENT', regimentId: reg.id, targetX: px, targetY: py });
       }

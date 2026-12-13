@@ -41,7 +41,38 @@ export function migrateSaveData(raw: CampaignSaveData): CampaignSaveData {
 
   const relations: Array<[string, number]> = [];
   const claims: Array<[string, number]> = [];
+  const diplomaticPairs: NonNullable<CampaignSaveData['diplomaticPairs']> = [];
+  const seenPairs = new Set<string>();
   const realms = Array.isArray(raw.realms) ? raw.realms : [];
+
+  // Synthesize active WAR states for any in-flight realm-vs-realm offensives in legacy v1 saves
+  if (Array.isArray(raw.offensives)) {
+    for (const off of raw.offensives) {
+      if (!off || off.attackerId <= 0 || off.targetOwnerId <= 0 || off.attackerId === off.targetOwnerId) {
+        continue;
+      }
+      const a = Math.min(off.attackerId, off.targetOwnerId);
+      const b = Math.max(off.attackerId, off.targetOwnerId);
+      const pk = `${a}:${b}`;
+      if (seenPairs.has(pk)) continue;
+      seenPairs.add(pk);
+      diplomaticPairs.push({
+        realmA: a,
+        realmB: b,
+        state: 'WAR',
+        declaredByRealmId: off.attackerId,
+        countdownSec: 0,
+        warDurationSec: 15,
+        warExhaustionA: 0,
+        warExhaustionB: 0,
+        truceRemainingSec: 0,
+        truceReason: null,
+        hadClaimOnDeclare: false,
+        peaceOfferFromId: null,
+        peaceOfferCooldownSec: 0,
+      });
+    }
+  }
 
   for (const a of realms) {
     if (!a.alive) continue;
@@ -64,7 +95,7 @@ export function migrateSaveData(raw: CampaignSaveData): CampaignSaveData {
     ...raw,
     version: 2,
     milestones,
-    diplomaticPairs: [],
+    diplomaticPairs,
     relations,
     claims,
     grudges: [],
@@ -75,5 +106,8 @@ export function migrateSaveData(raw: CampaignSaveData): CampaignSaveData {
     diplomacyLog: [],
     queuedOrders: [],
     diplomaticDispatchQueue: [],
+    recentConqueredTiles: [],
+    coalitionCooldownUntil: [],
+    stageElapsedSec: raw.elapsedSec ?? 0,
   };
 }

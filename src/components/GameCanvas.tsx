@@ -21,8 +21,6 @@ import {
 } from '../game/types';
 
 export interface HoverInfo {
-  screenX: number;
-  screenY: number;
   odds: BattleOddsPreview | null;
   founding: FoundingPreview | null;
   buildStatus: {
@@ -62,9 +60,11 @@ interface GameCanvasProps {
   allocationPct: number;
   graphicsResolution: GraphicsResolutionId;
   touchNavMode: TouchNavMode;
+  inputBlocked?: boolean;
   cameraControlRef?: React.MutableRefObject<CameraControlHandle | null>;
   onHudUpdate: (snap: HudSnapshot) => void;
   onHoverChange: (hover: HoverInfo | null) => void;
+  onHoverPosUpdate?: (pos: { x: number; y: number } | null) => void;
   onModeAutoReset: (mode: CommandMode) => void;
   onRequestDeclareWar: (req: PendingWarConfirmation) => void;
 }
@@ -76,9 +76,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   allocationPct,
   graphicsResolution,
   touchNavMode,
+  inputBlocked = false,
   cameraControlRef,
   onHudUpdate,
   onHoverChange,
+  onHoverPosUpdate,
   onModeAutoReset,
   onRequestDeclareWar,
 }) => {
@@ -92,8 +94,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const allocRef = useRef<number>(allocationPct);
   const graphicsResRef = useRef<GraphicsResolutionId>(graphicsResolution);
   const touchNavModeRef = useRef<TouchNavMode>(touchNavMode);
+  const inputBlockedRef = useRef<boolean>(inputBlocked);
   const onHudRef = useRef(onHudUpdate);
   const onHoverRef = useRef(onHoverChange);
+  const onHoverPosRef = useRef(onHoverPosUpdate);
   const onModeResetRef = useRef(onModeAutoReset);
   const onRequestDeclareWarRef = useRef(onRequestDeclareWar);
 
@@ -102,8 +106,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   allocRef.current = allocationPct;
   graphicsResRef.current = graphicsResolution;
   touchNavModeRef.current = touchNavMode;
+  inputBlockedRef.current = inputBlocked;
   onHudRef.current = onHudUpdate;
   onHoverRef.current = onHoverChange;
+  onHoverPosRef.current = onHoverPosUpdate;
   onModeResetRef.current = onModeAutoReset;
   onRequestDeclareWarRef.current = onRequestDeclareWar;
 
@@ -274,9 +280,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       }
     };
 
-    const makeEmptyHover = (screenX: number, screenY: number): HoverInfo => ({
-      screenX,
-      screenY,
+    const makeEmptyHover = (): HoverInfo => ({
       odds: null,
       founding: null,
       buildStatus: null,
@@ -286,11 +290,33 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       noBorderTarget: null,
     });
 
+    let lastHoverSig: string | null = null;
+    const clearHover = () => {
+      ptrHoveredClear();
+      if (lastHoverSig !== null) {
+        lastHoverSig = null;
+        onHoverRef.current(null);
+      }
+      onHoverPosRef.current?.(null);
+    };
+    function ptrHoveredClear() {
+      pointerRef.current.hoveredEntity = null;
+    }
+    const publishHover = (info: HoverInfo) => {
+      const sig = JSON.stringify(info);
+      if (sig !== lastHoverSig) {
+        lastHoverSig = sig;
+        onHoverRef.current(info);
+      }
+      onHoverPosRef.current?.({ x: pointerRef.current.screenX, y: pointerRef.current.screenY });
+    };
+
     const emitHover = () => {
       const engine = engineRef.current;
       const ptr = pointerRef.current;
 
       if (
+        inputBlockedRef.current ||
         lastInputWasTouch ||
         !ptr.pointerOverCanvas ||
         !ptr.hoverCell ||
@@ -299,15 +325,13 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         engine.phase === 'VICTORY' ||
         engine.phase === 'GAME_OVER'
       ) {
-        ptr.hoveredEntity = null;
-        onHoverRef.current(null);
+        clearHover();
         updateCursor();
         return;
       }
 
       if (engine.phase === 'PLAYING' && engine.godMode.brush !== 'NONE') {
-        ptr.hoveredEntity = null;
-        onHoverRef.current(null);
+        clearHover();
         updateCursor();
         return;
       }
@@ -326,15 +350,15 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
       const { x, y } = ptr.hoverCell;
       if (x < 0 || x >= engine.gridW || y < 0 || y >= engine.gridH) {
-        onHoverRef.current(null);
+        clearHover();
         return;
       }
 
       // 1. Founding Phase (with smart coastal snap)
       if (engine.phase === 'FOUNDING') {
         const resolved = engine.resolveFoundingCell(x, y);
-        onHoverRef.current({
-          ...makeEmptyHover(ptr.screenX, ptr.screenY),
+        publishHover({
+          ...makeEmptyHover(),
           founding: resolved.preview,
         });
         return;
@@ -347,8 +371,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           const reg = engine.regiments.find((r) => r.id === ent.id);
           if (reg) {
             const isSel = engine.selectedRegimentIds.includes(reg.id);
-            onHoverRef.current({
-              ...makeEmptyHover(ptr.screenX, ptr.screenY),
+            publishHover({
+              ...makeEmptyHover(),
               entityTip: {
                 title: `${reg.name} · ${Math.floor(reg.troops)} troops`,
                 subtitle: isSel
@@ -363,8 +387,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           const g = engine.structures.find((s) => s.id === ent.id);
           if (g) {
             const isSel = engine.selectedGarrisonIds.includes(g.id);
-            onHoverRef.current({
-              ...makeEmptyHover(ptr.screenX, ptr.screenY),
+            publishHover({
+              ...makeEmptyHover(),
               entityTip: {
                 title: `Forward Garrison · ${Math.floor(g.stationedTroops)} stationed`,
                 subtitle: isSel
@@ -379,8 +403,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           const p = engine.structures.find((s) => s.id === ent.id);
           if (p) {
             const isSel = engine.selectedPortId === p.id;
-            onHoverRef.current({
-              ...makeEmptyHover(ptr.screenX, ptr.screenY),
+            publishHover({
+              ...makeEmptyHover(),
               entityTip: {
                 title: 'Coastal Port',
                 subtitle: isSel
@@ -392,8 +416,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             return;
           }
         } else if (ent.kind === 'PORT_RALLY') {
-          onHoverRef.current({
-            ...makeEmptyHover(ptr.screenX, ptr.screenY),
+          publishHover({
+            ...makeEmptyHover(),
             entityTip: {
               title: 'Naval Rally Waypoint',
               subtitle: 'Click to launch invasion fleet now (or press F)',
@@ -413,8 +437,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                   : t.townUpgrade === 'MINT'
                     ? 'Guild Mint (+5.5g/s & +20% local def)'
                     : 'Click to commission Market, Granary, or Mint';
-            onHoverRef.current({
-              ...makeEmptyHover(ptr.screenX, ptr.screenY),
+            publishHover({
+              ...makeEmptyHover(),
               entityTip: {
                 title: kindLabel,
                 subtitle: upg,
@@ -424,8 +448,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             return;
           }
         } else if (ent.kind === 'CORRIDOR') {
-          onHoverRef.current({
-            ...makeEmptyHover(ptr.screenX, ptr.screenY),
+          publishHover({
+            ...makeEmptyHover(),
             entityTip: {
               title: 'Assault Corridor (+18% Attack)',
               subtitle: 'Click to clear this corridor · Drag from your land to plot a new one',
@@ -439,8 +463,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       // 3. Muster Mode (with smart snap)
       if (mode === 'MUSTER') {
         const resolved = engine.resolveMusterCell(1, musterClassRef.current, x, y);
-        onHoverRef.current({
-          ...makeEmptyHover(ptr.screenX, ptr.screenY),
+        publishHover({
+          ...makeEmptyHover(),
           musterStatus: {
             ok: resolved.ok,
             reason: resolved.reason,
@@ -459,15 +483,15 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         mode === 'OUTPOST'
       ) {
         const resolved = engine.resolveStructureCell(1, mode, x, y);
-        onHoverRef.current({
-          ...makeEmptyHover(ptr.screenX, ptr.screenY),
+        publishHover({
+          ...makeEmptyHover(),
           buildStatus: { ok: resolved.ok, reason: resolved.reason, mode },
         });
         return;
       }
 
       if (mode === 'CORRIDOR') {
-        onHoverRef.current(null);
+        clearHover();
         return;
       }
 
@@ -478,8 +502,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           const realm = engine.getRealm(target.ownerId);
           const pact = engine.getPactBetween(1, target.ownerId);
           if (realm) {
-            onHoverRef.current({
-              ...makeEmptyHover(ptr.screenX, ptr.screenY),
+            publishHover({
+              ...makeEmptyHover(),
               entityTip: {
                 title: realm.name,
                 subtitle: pact
@@ -493,7 +517,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             return;
           }
         }
-        onHoverRef.current(null);
+        clearHover();
         return;
       }
 
@@ -508,8 +532,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         const dest = engine.resolveRegimentMoveTarget(x, y);
         if (dest) {
           const terr = engine.map.terrain[dest.y * engine.gridW + dest.x] as TerrainType;
-          onHoverRef.current({
-            ...makeEmptyHover(ptr.screenX, ptr.screenY),
+          publishHover({
+            ...makeEmptyHover(),
             regimentMarch: {
               regimentName: unitLabel,
               terrainLabel: TERRAIN_INFO[terr].label,
@@ -517,8 +541,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             },
           });
         } else {
-          onHoverRef.current({
-            ...makeEmptyHover(ptr.screenX, ptr.screenY),
+          publishHover({
+            ...makeEmptyHover(),
             regimentMarch: {
               regimentName: unitLabel,
               terrainLabel: 'Open Sea',
@@ -539,8 +563,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       if (resolvedTarget) {
         const odds = engine.evaluateBattleOdds(resolvedTarget.x, resolvedTarget.y, allocRef.current);
         if (odds) {
-          onHoverRef.current({
-            ...makeEmptyHover(ptr.screenX, ptr.screenY),
+          publishHover({
+            ...makeEmptyHover(),
             odds,
           });
           return;
@@ -549,8 +573,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         if (ownerId > 0 && ownerId !== 1) {
           const realm = engine.getRealm(ownerId);
           if (realm) {
-            onHoverRef.current({
-              ...makeEmptyHover(ptr.screenX, ptr.screenY),
+            publishHover({
+              ...makeEmptyHover(),
               noBorderTarget: { name: realm.name },
             });
             return;
@@ -574,8 +598,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               : node.type === 'SILVER_MINE'
                 ? 'Silver Mine'
                 : 'Fertile Valley';
-          onHoverRef.current({
-            ...makeEmptyHover(ptr.screenX, ptr.screenY),
+          publishHover({
+            ...makeEmptyHover(),
             entityTip: {
               title: `${node.name} · ${kindName}`,
               subtitle: `${ownerName} · +${node.goldPerSec}g/s treasury & +${node.troopCapBonus} troop cap`,
@@ -586,11 +610,20 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         }
       }
 
-      onHoverRef.current(null);
+      clearHover();
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (inputBlockedRef.current || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
       const key = e.key.toLowerCase();
+      if (e.shiftKey && key === 'a') return;
       if (['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(key)) {
         heldKeysRef.current.add(key);
       }
@@ -610,9 +643,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       pointerRef.current.isDraggingCorridor = false;
       pointerRef.current.isPaintingGodBrush = false;
       pointerRef.current.isBoxSelecting = false;
+      pointerRef.current.dragStartCell = null;
       pointerRef.current.pointerOverCanvas = false;
-      pointerRef.current.hoveredEntity = null;
-      onHoverRef.current(null);
+      clearHover();
+      updateCursor();
     };
 
     const onPointerLeave = () => {
@@ -620,9 +654,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       ptr.pointerOverCanvas = false;
       if (!ptr.isLeftDown && !ptr.isPanning) {
         ptr.hoverCell = null;
-        ptr.hoveredEntity = null;
-        onHoverRef.current(null);
       }
+      clearHover();
+      updateCursor();
     };
 
     const cancelActiveSinglePointerOps = () => {
@@ -638,7 +672,52 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       activePanPointerId = null;
     };
 
+    const capturePointer = (pointerId: number) => {
+      try {
+        canvas.setPointerCapture?.(pointerId);
+      } catch {
+        // ignore synthetic events
+      }
+    };
+
+    const releaseCapture = (pointerId: number) => {
+      try {
+        if (canvas.hasPointerCapture?.(pointerId)) {
+          canvas.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // ignore synthetic events
+      }
+    };
+
+    const onPointerCancel = (e: PointerEvent) => {
+      const isTouch = e.pointerType === 'touch';
+      const ptr = pointerRef.current;
+      releaseCapture(e.pointerId);
+      if (isTouch) {
+        activeTouches.delete(e.pointerId);
+        if (pinchState.active) {
+          if (activeTouches.size >= 2) {
+            const pts = Array.from(activeTouches.values());
+            pinchState.prevDist = Math.hypot(pts[1].sx - pts[0].sx, pts[1].sy - pts[0].sy);
+            pinchState.prevMidX = (pts[0].sx + pts[1].sx) * 0.5;
+            pinchState.prevMidY = (pts[0].sy + pts[1].sy) * 0.5;
+          } else {
+            pinchState.active = false;
+          }
+        }
+      }
+      const wasPainting = ptr.isPaintingGodBrush;
+      cancelActiveSinglePointerOps();
+      if (wasPainting) {
+        onHudRef.current(engineRef.current.getHudSnapshot());
+      }
+      clearHover();
+      updateCursor();
+    };
+
     const onPointerDown = (e: PointerEvent) => {
+      if (inputBlockedRef.current) return;
       audioEngine.unlock();
       const isTouch = e.pointerType === 'touch';
       lastInputWasTouch = isTouch;
@@ -662,12 +741,13 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           pinchState.prevDist = Math.hypot(pts[1].sx - pts[0].sx, pts[1].sy - pts[0].sy);
           pinchState.prevMidX = (pts[0].sx + pts[1].sx) * 0.5;
           pinchState.prevMidY = (pts[0].sy + pts[1].sy) * 0.5;
-          onHoverRef.current(null);
+          clearHover();
           return;
         }
       }
 
       if (!isTouch && (e.button === 1 || e.button === 2)) {
+        if (ptr.isLeftDown) return;
         ptr.isPanning = true;
         activePanPointerId = e.pointerId;
         ptr.panMoved = false;
@@ -675,17 +755,19 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ptr.panStartY = sy;
         ptr.camStartCx = cameraRef.current.cx;
         ptr.camStartCy = cameraRef.current.cy;
+        capturePointer(e.pointerId);
         updateCursor();
         return;
       }
 
       if (!isTouch && e.button !== 0) return;
+      if (!isTouch && ptr.isPanning) return;
       const engine = engineRef.current;
 
       if (engine.phase === 'FOUNDING') {
         if (engine.foundPlayerRealm(cell.x, cell.y)) {
           onHudRef.current(engine.getHudSnapshot());
-          onHoverRef.current(null);
+          clearHover();
         }
         return;
       }
@@ -709,6 +791,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         engine.godApplyBrush(cell.x, cell.y, false);
         if (engine.godMode.brush === 'ANNEX' || engine.godMode.brush === 'NEUTRALIZE') {
           ptr.isPaintingGodBrush = true;
+          capturePointer(e.pointerId);
         }
         onHudRef.current(engine.getHudSnapshot());
         return;
@@ -734,6 +817,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ptr.dragStartScreenX = sx;
         ptr.dragStartScreenY = sy;
         ptr.isDraggingCorridor = false;
+        capturePointer(e.pointerId);
         return;
       }
 
@@ -741,6 +825,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       if (mode === 'MUSTER') {
         const reg = engine.musterRegiment(1, musterClassRef.current, cell.x, cell.y, allocRef.current);
         if (reg) {
+          modeRef.current = 'ATTACK';
           onModeResetRef.current('ATTACK');
         }
         onHudRef.current(engine.getHudSnapshot());
@@ -761,7 +846,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ptr.boxStartY = sy;
         ptr.boxCurrentX = sx;
         ptr.boxCurrentY = sy;
-        onHoverRef.current(null);
+        capturePointer(e.pointerId);
+        clearHover();
         return;
       }
 
@@ -857,6 +943,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       ) {
         const built = engine.buildStructure(1, mode, cell.x, cell.y, allocRef.current);
         if (built) {
+          modeRef.current = 'ATTACK';
           onModeResetRef.current('ATTACK');
         }
         onHudRef.current(engine.getHudSnapshot());
@@ -898,9 +985,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       ptr.dragStartScreenX = sx;
       ptr.dragStartScreenY = sy;
       ptr.isDraggingAttack = false;
+      capturePointer(e.pointerId);
     };
 
     const onPointerMove = (e: PointerEvent) => {
+      if (inputBlockedRef.current) return;
       const isTouch = e.pointerType === 'touch';
       const rect = canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
@@ -975,6 +1064,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       }
 
       if (!isTouch) {
+        onHoverPosRef.current?.({ x: sx, y: sy });
         emitHover();
       }
     };
@@ -983,11 +1073,17 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       const isTouch = e.pointerType === 'touch';
       const ptr = pointerRef.current;
       const engine = engineRef.current;
+      releaseCapture(e.pointerId);
 
       if (isTouch) {
         activeTouches.delete(e.pointerId);
         if (pinchState.active) {
-          if (activeTouches.size < 2) {
+          if (activeTouches.size >= 2) {
+            const pts = Array.from(activeTouches.values());
+            pinchState.prevDist = Math.hypot(pts[1].sx - pts[0].sx, pts[1].sy - pts[0].sy);
+            pinchState.prevMidX = (pts[0].sx + pts[1].sx) * 0.5;
+            pinchState.prevMidY = (pts[0].sy + pts[1].sy) * 0.5;
+          } else {
             pinchState.active = false;
           }
           return;
@@ -1011,6 +1107,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             audioEngine.playUiClick();
             onHudRef.current(engine.getHudSnapshot());
           } else if (modeRef.current !== 'ATTACK') {
+            modeRef.current = 'ATTACK';
             onModeResetRef.current('ATTACK');
             audioEngine.playUiClick();
           } else if (
@@ -1096,7 +1193,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       const sy = e.clientY - rect.top;
       const cell = renderer.screenToGrid(sx, sy, cssW, cssH, cameraRef.current);
 
-      const releasedOverCanvas = e.target === canvas;
+      const releasedOverCanvas = e.target === canvas || canvas.hasPointerCapture?.(e.pointerId);
 
       if (engine.phase === 'PLAYING') {
         if (modeRef.current === 'CORRIDOR') {
@@ -1109,6 +1206,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               cell.y
             );
             if (created) {
+              modeRef.current = 'ATTACK';
               onModeResetRef.current('ATTACK');
             }
           } else if (releasedOverCanvas) {
@@ -1194,8 +1292,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     };
 
     const onWheel = (e: WheelEvent) => {
+      if (inputBlockedRef.current || engineRef.current.phase === 'TITLE_MENU') return;
       e.preventDefault();
-      if (engineRef.current.phase === 'TITLE_MENU') return;
+      if (Math.abs(e.deltaY) < 0.01) return;
 
       const rect = canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
@@ -1204,7 +1303,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
       // Zoom smoothly toward the pointer so units & borders stay pinned under cursor
       const before = renderer.screenToGridFloat(sx, sy, cssW, cssH, cam);
-      const factor = e.deltaY < 0 ? 1.12 : 0.89;
+      const clampedDelta = Math.max(-120, Math.min(120, e.deltaY));
+      const factor = Math.exp(-clampedDelta * 0.0014);
       cam.zoom = Math.max(0.95, Math.min(6.5, cam.zoom * factor));
       const after = renderer.screenToGridFloat(sx, sy, cssW, cssH, cam);
       cam.cx += before.x - after.x;
@@ -1214,6 +1314,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       pointerRef.current.screenX = sx;
       pointerRef.current.screenY = sy;
       pointerRef.current.hoverCell = renderer.screenToGrid(sx, sy, cssW, cssH, cam);
+      onHoverPosRef.current?.({ x: sx, y: sy });
       emitHover();
     };
 
@@ -1228,7 +1329,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     canvas.addEventListener('pointerleave', onPointerLeave);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
-    window.addEventListener('pointercancel', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
     canvas.addEventListener('wheel', onWheel, { passive: false });
     canvas.addEventListener('contextmenu', onContextMenu);
 
@@ -1238,6 +1339,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     let hoverSyncAccum = 0;
     let demoOrbit = 0;
     let lastMapId = engineRef.current.mapId;
+    let lastPhase = engineRef.current.phase;
+    let lastElapsedSec = engineRef.current.elapsedSec;
+    let lastSyncedPhase = engineRef.current.phase;
 
     const frame = (now: number) => {
       const rawDt = (now - lastTime) / 1000;
@@ -1247,21 +1351,27 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       const engine = engineRef.current;
       renderer.syncGridSize(engine.gridW, engine.gridH);
 
-      if (engine.mapId !== lastMapId) {
-        lastMapId = engine.mapId;
+      if (
+        engine.mapId !== lastMapId ||
+        (lastPhase === 'TITLE_MENU' && engine.phase === 'FOUNDING') ||
+        (engine.phase !== 'TITLE_MENU' && engine.elapsedSec < lastElapsedSec - 0.1)
+      ) {
         if (engine.phase !== 'TITLE_MENU') {
           cameraRef.current.cx = engine.gridW * 0.5;
           cameraRef.current.cy = engine.gridH * 0.5;
           cameraRef.current.zoom = 1.0;
         }
       }
+      lastMapId = engine.mapId;
+      lastPhase = engine.phase;
+      lastElapsedSec = engine.elapsedSec;
 
       if (engine.phase === 'TITLE_MENU') {
         demoOrbit += dt * 0.14;
         cameraRef.current.cx = engine.gridW * 0.5 + Math.cos(demoOrbit) * (engine.gridW * 0.035);
         cameraRef.current.cy = engine.gridH * 0.5 + Math.sin(demoOrbit * 0.8) * (engine.gridH * 0.032);
         cameraRef.current.zoom = 1.08;
-      } else {
+      } else if (!inputBlockedRef.current) {
         const panSpeed = ((40 * (engine.gridW / 200)) / cameraRef.current.zoom) * dt;
         const keys = heldKeysRef.current;
         if (keys.has('w') || keys.has('arrowup')) cameraRef.current.cy -= panSpeed;
@@ -1301,13 +1411,23 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       );
 
       hudSyncAccum += dt;
-      if (hudSyncAccum >= 0.12) {
+      const shouldSyncHud =
+        engine.phase !== lastSyncedPhase ||
+        ((engine.phase === 'PLAYING' || engine.phase === 'FOUNDING') && hudSyncAccum >= 0.12);
+      if (shouldSyncHud) {
         hudSyncAccum = 0;
+        lastSyncedPhase = engine.phase;
         onHudRef.current(engine.getHudSnapshot());
       }
 
       hoverSyncAccum += dt;
-      if (hoverSyncAccum >= 0.14 && pointerRef.current.hoverCell && pointerRef.current.pointerOverCanvas) {
+      if (
+        hoverSyncAccum >= 0.14 &&
+        !inputBlockedRef.current &&
+        !lastInputWasTouch &&
+        pointerRef.current.hoverCell &&
+        pointerRef.current.pointerOverCanvas
+      ) {
         hoverSyncAccum = 0;
         emitHover();
       }
@@ -1327,13 +1447,30 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       canvas.removeEventListener('pointerleave', onPointerLeave);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
-      window.removeEventListener('pointercancel', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
       canvas.removeEventListener('wheel', onWheel);
       canvas.removeEventListener('contextmenu', onContextMenu);
       resizeFnRef.current = null;
       if (cameraControlRef) cameraControlRef.current = null;
     };
   }, [engineRef, cameraControlRef]);
+
+  useEffect(() => {
+    if (!inputBlocked) return;
+    heldKeysRef.current.clear();
+    const ptr = pointerRef.current;
+    ptr.isPanning = false;
+    ptr.panMoved = false;
+    ptr.isLeftDown = false;
+    ptr.isDraggingAttack = false;
+    ptr.isDraggingCorridor = false;
+    ptr.isPaintingGodBrush = false;
+    ptr.isBoxSelecting = false;
+    ptr.dragStartCell = null;
+    ptr.hoveredEntity = null;
+    onHoverRef.current(null);
+    onHoverPosRef.current?.(null);
+  }, [inputBlocked]);
 
   return (
     <div ref={containerRef} className="fixed inset-0 w-full h-full overflow-hidden bg-[#09111E]">

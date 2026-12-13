@@ -6,12 +6,16 @@ export interface WorldSpatialCacheData {
   neutralBordersByRealm: Map<number, number[]>;
   rivalBordersByPair: Map<string, number[]>;
   ownBorderCellsByRealm: Map<number, AiOwnBorderCell[]>;
+  ownCoastCellsByRealm: Map<number, number[]>;
+  ownLandSampleByRealm: Map<number, number[]>;
   pairDefenseSummary: Map<string, AiCachedBorderSummary>;
   threatScores: Map<number, number>;
   lastBuiltAtSec: number;
 }
 
 const DEFENSE_CAP = 500;
+const COAST_SAMPLE_CAP = 160;
+const LAND_SAMPLE_CAP = 180;
 
 export class WorldSpatialCache {
   private data: WorldSpatialCacheData | null = null;
@@ -22,6 +26,18 @@ export class WorldSpatialCache {
     this.dirty = true;
   }
 
+  public isFresh(elapsedSec: number, minRebuildIntervalSec = 0.75): boolean {
+    return (
+      !this.dirty &&
+      this.data !== null &&
+      Math.abs(elapsedSec - this.lastBuiltElapsed) < minRebuildIntervalSec
+    );
+  }
+
+  public getCached(): WorldSpatialCacheData | null {
+    return this.data;
+  }
+
   public getOrRebuild(params: {
     elapsedSec: number;
     gridW: number;
@@ -29,25 +45,31 @@ export class WorldSpatialCache {
     totalLandTiles: number;
     owner: Uint8Array;
     terrain: Uint8Array;
+    isCoast?: Uint8Array;
     fortOwnerMask: Uint8Array;
     realms: readonly AiRealmSnapshot[];
     minRebuildIntervalSec?: number;
   }): WorldSpatialCacheData {
     const interval = params.minRebuildIntervalSec ?? 0.75;
-    if (!this.dirty && this.data && Math.abs(params.elapsedSec - this.lastBuiltElapsed) < interval) {
+    if (this.isFresh(params.elapsedSec, interval) && this.data) {
       return this.data;
     }
 
-    const { gridW, gridH, owner, terrain, fortOwnerMask, realms, totalLandTiles, elapsedSec } = params;
+    const { gridW, gridH, owner, terrain, isCoast, fortOwnerMask, realms, totalLandTiles, elapsedSec } = params;
     const neighborsByRealm = new Map<number, Set<number>>();
     const neutralBordersByRealm = new Map<number, number[]>();
     const rivalBordersByPair = new Map<string, number[]>();
     const ownBorderCellsByRealm = new Map<number, AiOwnBorderCell[]>();
+    const ownNeutralBorderCellsByRealm = new Map<number, AiOwnBorderCell[]>();
+    const ownCoastCellsByRealm = new Map<number, number[]>();
+    const ownLandSampleByRealm = new Map<number, number[]>();
+    const landTileStrideSeen = new Int32Array(256);
 
-    // Track per-pair accumulation for defense summaries
     const pairAcc = new Map<
-      string,
+      number,
       {
+        attackerId: number;
+        defenderId: number;
         count: number;
         sumDef: number;
         fortHits: number;
@@ -63,7 +85,61 @@ export class WorldSpatialCache {
       neighborsByRealm.set(r.id, new Set<number>());
       neutralBordersByRealm.set(r.id, []);
       ownBorderCellsByRealm.set(r.id, []);
+      ownNeutralBorderCellsByRealm.set(r.id, []);
+      ownCoastCellsByRealm.set(r.id, []);
+      ownLandSampleByRealm.set(r.id, []);
     }
+
+    const recordRivalNeighbor = (
+      cellOwner: number,
+      ao: number,
+      idx: number,
+      x: number,
+      y: number,
+      terr: TerrainType
+    ): void => {
+      neighborsByRealm.get(ao)?.add(cellOwner);
+      neighborsByRealm.get(cellOwner)?.add(ao);
+
+      const packed = (ao << 8) | cellOwner;
+      let pairList = rivalBordersByPair.get(`${ao}:${cellOwner}`);
+      if (!pairList) {
+        pairList = [];
+        rivalBordersByPair.set(`${ao}:${cellOwner}`, pairList);
+      }
+      if (pairList.length < DEFENSE_CAP) {
+        pairList.push(idx);
+      }
+
+      const hasFort = fortOwnerMask[idx] === cellOwner;
+      const terrDef = TERRAIN_INFO[terr]?.defenseBonus ?? 0;
+      const defMult = (1 + terrDef) * (hasFort ? 1 + FORT_DEFENSE_BONUS : 1);
+
+      let acc = pairAcc.get(packed);
+      if (!acc) {
+        acc = {
+          attackerId: ao,
+          defenderId: cellOwner,
+          count: 0,
+          sumDef: 0,
+          fortHits: 0,
+          sumX: 0,
+          sumY: 0,
+          weakestIdx: idx,
+          weakestDef: defMult,
+        };
+        pairAcc.set(packed, acc);
+      }
+      acc.count++;
+      acc.sumDef += defMult;
+      if (hasFort) acc.fortHits++;
+      acc.sumX += x;
+      acc.sumY += y;
+      if (defMult < acc.weakestDef) {
+        acc.weakestDef = defMult;
+        acc.weakestIdx = idx;
+      }
+    };
 
     for (let y = 0; y < gridH; y++) {
       const row = y * gridW;
@@ -73,98 +149,126 @@ export class WorldSpatialCache {
         if (terr === TerrainType.Ocean) continue;
 
         const cellOwner = owner[idx];
-        const left = x > 0 ? owner[idx - 1] : cellOwner;
-        const right = x < gridW - 1 ? owner[idx + 1] : cellOwner;
-        const up = y > 0 ? owner[idx - gridW] : cellOwner;
-        const down = y < gridH - 1 ? owner[idx + gridW] : cellOwner;
+        // Mask Ocean neighbors to cellOwner so coastline tiles never pollute land borders
+        const left = x > 0 && terrain[idx - 1] !== TerrainType.Ocean ? owner[idx - 1] : cellOwner;
+        const right = x < gridW - 1 && terrain[idx + 1] !== TerrainType.Ocean ? owner[idx + 1] : cellOwner;
+        const up = y > 0 && terrain[idx - gridW] !== TerrainType.Ocean ? owner[idx - gridW] : cellOwner;
+        const down = y < gridH - 1 && terrain[idx + gridW] !== TerrainType.Ocean ? owner[idx + gridW] : cellOwner;
 
         if (cellOwner === 0) {
-          // Neutral cell adjacent to up to 4 different realms
           let addedA = 0;
           let addedB = 0;
-          const adj = [left, right, up, down];
-          for (let k = 0; k < 4; k++) {
-            const ao = adj[k];
-            if (ao > 0 && ao !== addedA && ao !== addedB) {
-              const list = neutralBordersByRealm.get(ao);
-              if (list) list.push(idx);
-              if (addedA === 0) addedA = ao;
-              else addedB = ao;
-            }
+          let addedC = 0;
+          if (left > 0) {
+            neutralBordersByRealm.get(left)?.push(idx);
+            addedA = left;
+          }
+          if (right > 0 && right !== addedA) {
+            neutralBordersByRealm.get(right)?.push(idx);
+            if (addedA === 0) addedA = right;
+            else addedB = right;
+          }
+          if (up > 0 && up !== addedA && up !== addedB) {
+            neutralBordersByRealm.get(up)?.push(idx);
+            if (addedA === 0) addedA = up;
+            else if (addedB === 0) addedB = up;
+            else addedC = up;
+          }
+          if (down > 0 && down !== addedA && down !== addedB && down !== addedC) {
+            neutralBordersByRealm.get(down)?.push(idx);
           }
           continue;
         }
 
-        // Owned cell: record foreign neighbors & border defense stats
-        let foreignNeighbor = -1;
-        let seen1 = 0;
-        let seen2 = 0;
-        const adj = [left, right, up, down];
-        for (let k = 0; k < 4; k++) {
-          const ao = adj[k];
-          if (ao === cellOwner) continue;
-          if (foreignNeighbor === -1 || (foreignNeighbor === 0 && ao > 0)) {
-            foreignNeighbor = ao;
+        // Sample coastal & interior land cells for O(1) AI Port/Town spot selection
+        if (isCoast && isCoast[idx] === 1) {
+          const coastList = ownCoastCellsByRealm.get(cellOwner);
+          if (coastList && coastList.length < COAST_SAMPLE_CAP) {
+            coastList.push(idx);
           }
-          if (ao <= 0) continue;
-          if (ao === seen1 || ao === seen2) continue;
-          if (seen1 === 0) seen1 = ao;
-          else seen2 = ao;
-
-          neighborsByRealm.get(ao)?.add(cellOwner);
-          neighborsByRealm.get(cellOwner)?.add(ao);
-
-          // `idx` belongs to `cellOwner` and borders `ao` -> attackable by `ao`!
-          const pairKey = `${ao}:${cellOwner}`;
-          let pairList = rivalBordersByPair.get(pairKey);
-          if (!pairList) {
-            pairList = [];
-            rivalBordersByPair.set(pairKey, pairList);
-          }
-          if (pairList.length < DEFENSE_CAP) {
-            pairList.push(idx);
-          }
-
-          const hasFort = fortOwnerMask[idx] === cellOwner;
-          const terrDef = TERRAIN_INFO[terr]?.defenseBonus ?? 0;
-          const defMult = (1 + terrDef) * (hasFort ? 1 + FORT_DEFENSE_BONUS : 1);
-
-          let acc = pairAcc.get(pairKey);
-          if (!acc) {
-            acc = {
-              count: 0,
-              sumDef: 0,
-              fortHits: 0,
-              sumX: 0,
-              sumY: 0,
-              weakestIdx: idx,
-              weakestDef: defMult,
-            };
-            pairAcc.set(pairKey, acc);
-          }
-          acc.count++;
-          acc.sumDef += defMult;
-          if (hasFort) acc.fortHits++;
-          acc.sumX += x;
-          acc.sumY += y;
-          if (defMult < acc.weakestDef) {
-            acc.weakestDef = defMult;
-            acc.weakestIdx = idx;
+        }
+        if (cellOwner < 256) {
+          const seenN = landTileStrideSeen[cellOwner]++;
+          if ((seenN & 3) === 0) {
+            const landList = ownLandSampleByRealm.get(cellOwner);
+            if (landList && landList.length < LAND_SAMPLE_CAP) {
+              landList.push(idx);
+            }
           }
         }
 
-        if (foreignNeighbor !== -1) {
+        let foreignNeighbor = -1;
+        let seen1 = 0;
+        let seen2 = 0;
+        let seen3 = 0;
+
+        if (left !== cellOwner) {
+          foreignNeighbor = left;
+          if (left > 0) {
+            seen1 = left;
+            recordRivalNeighbor(cellOwner, left, idx, x, y, terr);
+          }
+        }
+        if (right !== cellOwner) {
+          if (foreignNeighbor === -1 || (foreignNeighbor === 0 && right > 0)) {
+            foreignNeighbor = right;
+          }
+          if (right > 0 && right !== seen1) {
+            if (seen1 === 0) seen1 = right;
+            else seen2 = right;
+            recordRivalNeighbor(cellOwner, right, idx, x, y, terr);
+          }
+        }
+        if (up !== cellOwner) {
+          if (foreignNeighbor === -1 || (foreignNeighbor === 0 && up > 0)) {
+            foreignNeighbor = up;
+          }
+          if (up > 0 && up !== seen1 && up !== seen2) {
+            if (seen1 === 0) seen1 = up;
+            else if (seen2 === 0) seen2 = up;
+            else seen3 = up;
+            recordRivalNeighbor(cellOwner, up, idx, x, y, terr);
+          }
+        }
+        if (down !== cellOwner) {
+          if (foreignNeighbor === -1 || (foreignNeighbor === 0 && down > 0)) {
+            foreignNeighbor = down;
+          }
+          if (down > 0 && down !== seen1 && down !== seen2 && down !== seen3) {
+            recordRivalNeighbor(cellOwner, down, idx, x, y, terr);
+          }
+        }
+
+        if (foreignNeighbor > 0) {
           const ownList = ownBorderCellsByRealm.get(cellOwner);
           if (ownList && ownList.length < DEFENSE_CAP) {
             ownList.push({ idx, x, y, foreignOwnerId: foreignNeighbor, terrain: terr });
+          }
+        } else if (foreignNeighbor === 0) {
+          const neutralOwnList = ownNeutralBorderCellsByRealm.get(cellOwner);
+          if (neutralOwnList && neutralOwnList.length < DEFENSE_CAP) {
+            neutralOwnList.push({ idx, x, y, foreignOwnerId: 0, terrain: terr });
+          }
+        }
+      }
+    }
+
+    // Backfill neutral land borders only after rival frontlines so enemy borders are never crowded out
+    for (const [realmId, list] of ownBorderCellsByRealm) {
+      if (list.length < DEFENSE_CAP) {
+        const neutralList = ownNeutralBorderCellsByRealm.get(realmId);
+        if (neutralList && neutralList.length > 0) {
+          const remaining = DEFENSE_CAP - list.length;
+          for (let i = 0; i < Math.min(remaining, neutralList.length); i++) {
+            list.push(neutralList[i]);
           }
         }
       }
     }
 
     const pairDefenseSummary = new Map<string, AiCachedBorderSummary>();
-    for (const [key, acc] of pairAcc) {
-      pairDefenseSummary.set(key, {
+    for (const acc of pairAcc.values()) {
+      pairDefenseSummary.set(`${acc.attackerId}:${acc.defenderId}`, {
         borderLen: acc.count,
         avgDefenseMult: acc.sumDef / Math.max(1, acc.count),
         fortCoverage: acc.fortHits / Math.max(1, acc.count),
@@ -190,6 +294,8 @@ export class WorldSpatialCache {
       neutralBordersByRealm,
       rivalBordersByPair,
       ownBorderCellsByRealm,
+      ownCoastCellsByRealm,
+      ownLandSampleByRealm,
       pairDefenseSummary,
       threatScores,
       lastBuiltAtSec: elapsedSec,

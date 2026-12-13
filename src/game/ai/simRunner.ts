@@ -151,7 +151,7 @@ export function runHeadlessSimulation(params: {
       }
       if (pair.state === 'WAR' && (pair.realmA === 1 || pair.realmB === 1)) {
         const otherId = pair.realmA === 1 ? pair.realmB : pair.realmA;
-        if (pair.declaredByRealmId === 1 || engine.alliances.some((a) => a.realmA === otherId || a.realmB === otherId)) {
+        if (pair.declaredByRealmId === 1) {
           warnedRealmsForPlayer.add(otherId);
         }
       }
@@ -165,6 +165,9 @@ export function runHeadlessSimulation(params: {
     engine.step(dt);
     aiTimes.push(engine.lastAiTickMs);
 
+    for (const ck of prevClaims) {
+      if (!engine.claims.has(ck)) prevClaims.delete(ck);
+    }
     for (const [ck] of engine.claims) {
       if (!prevClaims.has(ck)) {
         prevClaims.add(ck);
@@ -189,7 +192,10 @@ export function runHeadlessSimulation(params: {
     for (const entry of engine.diplomacyLog) {
       if (seenLogIds.has(entry.id)) continue;
       seenLogIds.add(entry.id);
-      if (entry.category === 'WAR' && entry.text.includes('declared war')) {
+      if (
+        entry.category === 'WAR' &&
+        (entry.text.includes('declared war') || entry.text.includes('WAR DECLARED:'))
+      ) {
         const declId = entry.involvedRealmIds[0];
         const decl = engine.getRealm(declId);
         if (decl && !decl.isPlayer) {

@@ -36,7 +36,7 @@ function formatSavedTime(ts: number): string {
   }
 }
 
-export const SaveLoadModal: React.FC<SaveLoadModalProps> = ({
+export const SaveLoadModal: React.FC<SaveLoadModalProps> = React.memo(({
   open,
   canSaveCurrent,
   currentLabel,
@@ -224,4 +224,5 @@ export const SaveLoadModal: React.FC<SaveLoadModalProps> = ({
       </div>
     </div>
   );
-};
+});
+SaveLoadModal.displayName = 'SaveLoadModal';

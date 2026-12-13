@@ -908,6 +908,36 @@ function splitRingAtAntimeridian(ring: number[][]): number[][][] {
   return out;
 }
 
+function computeRingBBox(ring: ReadonlyArray<ReadonlyArray<number>>): [number, number, number, number] {
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  for (let i = 0; i < ring.length; i++) {
+    const lon = ring[i][0];
+    const lat = ring[i][1];
+    if (lon < minLon) minLon = lon;
+    if (lon > maxLon) maxLon = lon;
+    if (lat < minLat) minLat = lat;
+    if (lat > maxLat) maxLat = lat;
+  }
+  return [minLon, maxLon, minLat, maxLat];
+}
+
+function pointInLonLatRing(lon: number, lat: number, ring: ReadonlyArray<ReadonlyArray<number>>): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0];
+    const yi = ring[i][1];
+    const xj = ring[j][0];
+    const yj = ring[j][1];
+    if ((yi > lat) !== (yj > lat) && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
 // Decode Natural Earth 1:50m world land polygons once and cache in memory
 let cachedLandPolygons: number[][][][] | null = null;
 
@@ -926,8 +956,40 @@ function getWorldLandPolygons(): number[][][][] {
       const splitHoles = splitRingAtAntimeridian(rings[r]);
       for (const h of splitHoles) holePieces.push(h);
     }
-    for (let i = 0; i < outerPieces.length; i++) {
-      polys.push(i === 0 && holePieces.length > 0 ? [outerPieces[i], ...holePieces] : [outerPieces[i]]);
+    const grouped: number[][][][] = outerPieces.map((outer) => [outer]);
+    if (holePieces.length > 0) {
+      if (outerPieces.length === 1) {
+        grouped[0].push(...holePieces);
+      } else {
+        const outerBoxes = outerPieces.map((o) => computeRingBBox(o));
+        for (const hole of holePieces) {
+          if (hole.length === 0) continue;
+          // Average vertex inside the hole ring for reliable outer containment check
+          let sumLon = 0;
+          let sumLat = 0;
+          for (let k = 0; k < hole.length; k++) {
+            sumLon += hole[k][0];
+            sumLat += hole[k][1];
+          }
+          const testLon = sumLon / hole.length;
+          const testLat = sumLat / hole.length;
+          let targetIdx = 0;
+          for (let i = 0; i < outerPieces.length; i++) {
+            const [minLon, maxLon, minLat, maxLat] = outerBoxes[i];
+            if (testLon >= minLon && testLon <= maxLon && testLat >= minLat && testLat <= maxLat) {
+              if (pointInLonLatRing(testLon, testLat, outerPieces[i])) {
+                targetIdx = i;
+                break;
+              }
+              targetIdx = i;
+            }
+          }
+          grouped[targetIdx].push(hole);
+        }
+      }
+    }
+    for (const poly of grouped) {
+      polys.push(poly);
     }
   };
 
@@ -1209,8 +1271,8 @@ export function generateRegionalMap(id: MapId): GeneratedMap {
     maskCanvas.width = gridW;
     maskCanvas.height = gridH;
     const mctx = maskCanvas.getContext('2d')!;
-    mctx.fillStyle = '#000000';
-    mctx.fillRect(0, 0, gridW, gridH);
+    // Keep Ocean transparent (alpha = 0) so source-atop biomes clip strictly to filled land
+    mctx.clearRect(0, 0, gridW, gridH);
 
     mctx.save();
     if (clipPolygon && clipPolygon.length >= 3) {
@@ -1269,7 +1331,8 @@ export function generateRegionalMap(id: MapId): GeneratedMap {
       const r = pixels[p];
       const g = pixels[p + 1];
       const b = pixels[p + 2];
-      if (r > 96 || g > 96 || b > 96) {
+      const a = pixels[p + 3];
+      if (a > 96 && (r > 96 || g > 96 || b > 96)) {
         totalLandTiles++;
         if (b > 110) terrain[i] = TerrainType.Highlands;
         else if (g > 110) terrain[i] = TerrainType.Forest;

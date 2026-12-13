@@ -1,3 +1,4 @@
+import { pairKey } from './ai/scoring';
 import { GameEngine, pointToSegmentDist } from './engine';
 import { projectLonLat } from './maps';
 import {
@@ -11,6 +12,7 @@ import {
   GRID_W,
   MapId,
   OUTPOST_RADIUS,
+  Realm,
   REGIMENT_SPECS,
   RegimentClass,
   TERRAIN_INFO,
@@ -48,12 +50,12 @@ interface RealmVectorCache {
   path: Path2D;
 }
 
-interface PactBorderSegments {
-  allianceSegments: Array<[number, number, number, number]>;
-  activeSegments: Array<[number, number, number, number]>;
-  breakingSegments: Array<[number, number, number, number]>;
-  declaredSegments: Array<[number, number, number, number]>;
-  warSegments: Array<[number, number, number, number]>;
+interface PactBorderPaths {
+  alliance: Path2D | null;
+  active: Path2D | null;
+  breaking: Path2D | null;
+  declared: Path2D | null;
+  war: Path2D | null;
 }
 
 const MS_SEGMENTS: ReadonlyArray<ReadonlyArray<[number, number]>> = [
@@ -203,17 +205,25 @@ export class TacticalAtlasRenderer {
 
   // Incremental per-realm Path2D cache: skips Marching Squares for any realm whose tiles didn't change
   private realmPathCache = new Map<number, Path2D>();
-  private prevRealmCounts = new Int32Array(32);
-  private prevRealmHashes = new Int32Array(32);
+  private prevRealmCounts = new Int32Array(256);
+  private prevRealmHashes = new Int32Array(256);
   private lastSmoothPasses = -1;
   private realmVectors: RealmVectorCache[] = [];
-  private pactBorders: PactBorderSegments = {
-    allianceSegments: [],
-    activeSegments: [],
-    breakingSegments: [],
-    declaredSegments: [],
-    warSegments: [],
+  private pactBorderPaths: PactBorderPaths = {
+    alliance: null,
+    active: null,
+    breaking: null,
+    declared: null,
+    war: null,
   };
+  private territoryVersion = 0;
+  private lastElapsedSec = 0;
+  private playerCoastCells = new Int32Array(0);
+  private playerCoastVersion = -1;
+  private terrainGeoCanvas: HTMLCanvasElement | null = null;
+  private terrainGeoKey = '';
+  private viewportMapCanvas: HTMLCanvasElement | null = null;
+  private viewportMapKey = '';
   private territoryRebuildTimer = 0;
   private time = 0;
 
@@ -228,6 +238,8 @@ export class TacticalAtlasRenderer {
     // Trigger crisp re-evaluation of border smoothing if smoothness tier changed
     this.lastSmoothPasses = -1;
     this.territoryRebuildTimer = 0;
+    this.terrainGeoKey = '';
+    this.viewportMapKey = '';
   }
 
   public getMapTransform(
@@ -301,6 +313,7 @@ export class TacticalAtlasRenderer {
     isTouch = false
   ): HitEntity | null {
     if (engine.phase !== 'PLAYING') return null;
+    this.syncGridSize(engine.gridW, engine.gridH);
 
     const { scale, offsetX, offsetY } = this.getMapTransform(canvasW, canvasH, camera);
     const toSX = (gx: number) => offsetX + (gx + 0.5) * scale;
@@ -542,18 +555,308 @@ export class TacticalAtlasRenderer {
     this.highlandsCombinedPath = hasHighland ? highlandPath : null;
     this.mountainChevronsPath = hasChevrons ? chevronPath : null;
     this.cachedMapId = engine.map.id;
+    this.terrainGeoKey = '';
+    this.viewportMapKey = '';
+    this.territoryVersion++;
+  }
+
+  private ensureTerrainGeoCanvas(engine: GameEngine): HTMLCanvasElement | null {
+    if (typeof document === 'undefined') return null;
+    const gridW = engine.gridW;
+    const gridH = engine.gridH;
+    const key = `${this.cachedMapId}|${this.graphicsResolution}|${gridW}x${gridH}`;
+    if (this.terrainGeoCanvas && this.terrainGeoKey === key) {
+      return this.terrainGeoCanvas;
+    }
+
+    const geoScale = Math.max(4, Math.min(8, Math.floor(Math.min(2880 / gridW, 1680 / gridH))));
+    const geoW = gridW * geoScale;
+    const geoH = gridH * geoScale;
+
+    if (!this.terrainGeoCanvas) {
+      this.terrainGeoCanvas = document.createElement('canvas');
+    }
+    if (this.terrainGeoCanvas.width !== geoW || this.terrainGeoCanvas.height !== geoH) {
+      this.terrainGeoCanvas.width = geoW;
+      this.terrainGeoCanvas.height = geoH;
+    }
+    const gctx = this.terrainGeoCanvas.getContext('2d');
+    if (!gctx) return null;
+
+    const gfx = getGraphicsResolutionConfig(this.graphicsResolution);
+    const bathyScale = gridW / 200;
+
+    gctx.setTransform(1, 0, 0, 1, 0, 0);
+    gctx.clearRect(0, 0, geoW, geoH);
+    gctx.save();
+    gctx.scale(geoScale, geoScale);
+
+    if (this.clipPath) {
+      gctx.clip(this.clipPath);
+    }
+
+    gctx.lineJoin = 'round';
+    gctx.lineCap = 'round';
+
+    if (gfx.bathyPasses >= 2) {
+      gctx.strokeStyle = 'rgba(19, 38, 66, 0.72)';
+      gctx.lineWidth = Math.max(3.6 / bathyScale, 16 / geoScale);
+      gctx.stroke(this.landPath);
+    }
+    if (gfx.bathyPasses >= 1) {
+      gctx.strokeStyle = 'rgba(28, 55, 92, 0.76)';
+      gctx.lineWidth = Math.max(1.7 / bathyScale, 6.5 / geoScale);
+      gctx.stroke(this.landPath);
+    }
+
+    gctx.fillStyle = '#1D2939';
+    gctx.fill(this.landPath, 'evenodd');
+
+    gctx.save();
+    gctx.clip(this.landPath, 'evenodd');
+    if (this.forestsCombinedPath) {
+      gctx.fillStyle = '#18352E';
+      gctx.fill(this.forestsCombinedPath);
+      if (gfx.showCoastalHalo) {
+        gctx.strokeStyle = 'rgba(52, 211, 153, 0.14)';
+        gctx.lineWidth = 0.9 / geoScale;
+        gctx.stroke(this.forestsCombinedPath);
+      }
+    }
+    if (this.highlandsCombinedPath) {
+      gctx.fillStyle = '#2B3A50';
+      gctx.fill(this.highlandsCombinedPath);
+      if (gfx.showCoastalHalo) {
+        gctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
+        gctx.lineWidth = 1.0 / geoScale;
+        gctx.stroke(this.highlandsCombinedPath);
+      }
+    }
+    if (gfx.showMountainChevrons && this.mountainChevronsPath) {
+      gctx.strokeStyle = 'rgba(203, 213, 225, 0.28)';
+      gctx.lineWidth = 1.05 / geoScale;
+      gctx.stroke(this.mountainChevronsPath);
+    }
+    gctx.restore();
+    gctx.restore();
+
+    this.terrainGeoKey = key;
+    return this.terrainGeoCanvas;
+  }
+
+  private drawStaticMapStack(
+    targetCtx: CanvasRenderingContext2D,
+    canvasW: number,
+    canvasH: number,
+    engine: GameEngine,
+    ox: number,
+    oy: number,
+    scale: number,
+    zoom: number
+  ): void {
+    const gridW = engine.gridW;
+    const gridH = engine.gridH;
+    const gfx = getGraphicsResolutionConfig(this.graphicsResolution);
+
+    targetCtx.fillStyle = '#09111E';
+    targetCtx.fillRect(0, 0, canvasW, canvasH);
+
+    targetCtx.save();
+    targetCtx.beginPath();
+    targetCtx.rect(ox, oy, gridW * scale, gridH * scale);
+    targetCtx.clip();
+
+    this.renderGeoGraticule(targetCtx, engine, ox, oy, scale);
+
+    targetCtx.save();
+    targetCtx.translate(ox, oy);
+    targetCtx.scale(scale, scale);
+
+    if (this.clipPath) {
+      targetCtx.clip(this.clipPath);
+    }
+
+    targetCtx.lineJoin = 'round';
+    targetCtx.lineCap = 'round';
+
+    const geoCanvas = zoom <= 2.2 ? this.ensureTerrainGeoCanvas(engine) : null;
+    if (geoCanvas) {
+      targetCtx.drawImage(geoCanvas, 0, 0, gridW, gridH);
+    } else {
+      const bathyScale = gridW / 200;
+      if (gfx.bathyPasses >= 2) {
+        targetCtx.strokeStyle = 'rgba(19, 38, 66, 0.72)';
+        targetCtx.lineWidth = Math.max(3.6 / bathyScale, 16 / scale);
+        targetCtx.stroke(this.landPath);
+      }
+      if (gfx.bathyPasses >= 1) {
+        targetCtx.strokeStyle = 'rgba(28, 55, 92, 0.76)';
+        targetCtx.lineWidth = Math.max(1.7 / bathyScale, 6.5 / scale);
+        targetCtx.stroke(this.landPath);
+      }
+
+      targetCtx.fillStyle = '#1D2939';
+      targetCtx.fill(this.landPath, 'evenodd');
+    }
+
+    targetCtx.save();
+    targetCtx.clip(this.landPath, 'evenodd');
+
+    if (!geoCanvas) {
+      if (this.forestsCombinedPath) {
+        targetCtx.fillStyle = '#18352E';
+        targetCtx.fill(this.forestsCombinedPath);
+        if (gfx.showCoastalHalo) {
+          targetCtx.strokeStyle = 'rgba(52, 211, 153, 0.14)';
+          targetCtx.lineWidth = 0.9 / scale;
+          targetCtx.stroke(this.forestsCombinedPath);
+        }
+      }
+
+      if (this.highlandsCombinedPath) {
+        targetCtx.fillStyle = '#2B3A50';
+        targetCtx.fill(this.highlandsCombinedPath);
+        if (gfx.showCoastalHalo) {
+          targetCtx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
+          targetCtx.lineWidth = 1.0 / scale;
+          targetCtx.stroke(this.highlandsCombinedPath);
+        }
+      }
+
+      if (gfx.showMountainChevrons && this.mountainChevronsPath) {
+        targetCtx.strokeStyle = 'rgba(203, 213, 225, 0.28)';
+        targetCtx.lineWidth = 1.05 / scale;
+        targetCtx.stroke(this.mountainChevronsPath);
+      }
+    }
+
+    const borderW = (gridW >= 320 ? 1.55 : 1.85) / scale;
+    for (const rv of this.realmVectors) {
+      const realm = engine.getRealm(rv.realmId);
+      if (!realm || !realm.alive) continue;
+
+      const [r, g, b] = realm.color.fillRgb;
+      targetCtx.fillStyle = `rgba(${r}, ${g}, ${b}, 0.52)`;
+      targetCtx.fill(rv.path, 'evenodd');
+
+      targetCtx.strokeStyle = realm.color.border;
+      targetCtx.lineWidth = borderW;
+      targetCtx.stroke(rv.path);
+    }
+
+    if (this.riversCombinedPath) {
+      targetCtx.strokeStyle = 'rgba(56, 152, 224, 0.44)';
+      targetCtx.lineWidth = 1.35 / scale;
+      targetCtx.stroke(this.riversCombinedPath);
+    }
+
+    targetCtx.restore();
+
+    if (gfx.showCoastalHalo) {
+      targetCtx.strokeStyle = 'rgba(148, 197, 255, 0.42)';
+      targetCtx.lineWidth = 1.15 / scale;
+      targetCtx.stroke(this.landPath);
+    }
+
+    targetCtx.restore();
+
+    targetCtx.strokeStyle = 'rgba(148, 163, 184, 0.2)';
+    targetCtx.lineWidth = 1;
+    targetCtx.strokeRect(ox + 0.5, oy + 0.5, gridW * scale - 1, gridH * scale - 1);
+    targetCtx.restore();
+  }
+
+  private rebuildDiplomaticBorders(engine: GameEngine): void {
+    const gridW = engine.gridW;
+    const gridH = engine.gridH;
+    const owner = engine.owner;
+
+    const pairBorderType = new Map<number, 1 | 2 | 3 | 4 | 5>();
+    const intKey = (a: number, b: number) => (a < b ? (a << 8) | b : (b << 8) | a);
+
+    for (const pair of engine.diplomaticPairs.values()) {
+      if (pair.state === 'WAR') pairBorderType.set(intKey(pair.realmA, pair.realmB), 5);
+      else if (pair.state === 'DECLARED') pairBorderType.set(intKey(pair.realmA, pair.realmB), 4);
+    }
+    for (const p of engine.pacts) {
+      pairBorderType.set(intKey(p.realmA, p.realmB), p.status === 'ACTIVE' ? 2 : 3);
+    }
+    for (const al of engine.alliances) {
+      pairBorderType.set(intKey(al.realmA, al.realmB), al.status === 'ACTIVE' ? 1 : 3);
+    }
+
+    if (pairBorderType.size === 0) {
+      this.pactBorderPaths = {
+        alliance: null,
+        active: null,
+        breaking: null,
+        declared: null,
+        war: null,
+      };
+      engine.diplomacyBordersDirty = false;
+      return;
+    }
+
+    let pAlliance: Path2D | null = null;
+    let pActive: Path2D | null = null;
+    let pBreaking: Path2D | null = null;
+    let pDeclared: Path2D | null = null;
+    let pWar: Path2D | null = null;
+
+    const addSeg = (kind: 1 | 2 | 3 | 4 | 5 | undefined, x1: number, y1: number, x2: number, y2: number) => {
+      if (!kind) return;
+      let target: Path2D;
+      if (kind === 1) target = pAlliance ?? (pAlliance = new Path2D());
+      else if (kind === 2) target = pActive ?? (pActive = new Path2D());
+      else if (kind === 3) target = pBreaking ?? (pBreaking = new Path2D());
+      else if (kind === 4) target = pDeclared ?? (pDeclared = new Path2D());
+      else target = pWar ?? (pWar = new Path2D());
+      target.moveTo(x1, y1);
+      target.lineTo(x2, y2);
+    };
+
+    for (let y = 0; y < gridH; y++) {
+      const row = y * gridW;
+      const hasDown = y + 1 < gridH;
+      for (let x = 0; x < gridW; x++) {
+        const o = owner[row + x];
+        if (o === 0) continue;
+
+        if (x + 1 < gridW) {
+          const right = owner[row + x + 1];
+          if (right > 0 && right !== o) {
+            addSeg(pairBorderType.get(intKey(o, right)), x + 1, y, x + 1, y + 1);
+          }
+        }
+        if (hasDown) {
+          const down = owner[row + gridW + x];
+          if (down > 0 && down !== o) {
+            addSeg(pairBorderType.get(intKey(o, down)), x, y + 1, x + 1, y + 1);
+          }
+        }
+      }
+    }
+
+    this.pactBorderPaths = {
+      alliance: pAlliance,
+      active: pActive,
+      breaking: pBreaking,
+      declared: pDeclared,
+      war: pWar,
+    };
+    engine.diplomacyBordersDirty = false;
   }
 
   private rebuildTerritoryVectors(engine: GameEngine): void {
     const gridW = engine.gridW;
     const gridH = engine.gridH;
     const gfx = getGraphicsResolutionConfig(this.graphicsResolution);
-    const minX = new Int16Array(32).fill(gridW);
-    const maxX = new Int16Array(32).fill(-1);
-    const minY = new Int16Array(32).fill(gridH);
-    const maxY = new Int16Array(32).fill(-1);
-    const counts = new Int32Array(32);
-    const hashes = new Int32Array(32);
+    const minX = new Int16Array(256).fill(gridW);
+    const maxX = new Int16Array(256).fill(-1);
+    const minY = new Int16Array(256).fill(gridH);
+    const maxY = new Int16Array(256).fill(-1);
+    const counts = new Int32Array(256);
+    const hashes = new Int32Array(256);
 
     const owner = engine.owner;
     for (let y = 0; y < gridH; y++) {
@@ -561,7 +864,7 @@ export class TacticalAtlasRenderer {
       for (let x = 0; x < gridW; x++) {
         const idx = row + x;
         const o = owner[idx];
-        if (o > 0 && o < 32) {
+        if (o > 0 && o < 256) {
           if (x < minX[o]) minX[o] = x;
           if (x > maxX[o]) maxX[o] = x;
           if (y < minY[o]) minY[o] = y;
@@ -578,7 +881,7 @@ export class TacticalAtlasRenderer {
     const nextVectors: RealmVectorCache[] = [];
 
     for (const r of engine.realms) {
-      if (!r.alive || r.id >= 32 || maxX[r.id] < 0) continue;
+      if (!r.alive || r.id >= 256 || maxX[r.id] < 0) continue;
       let path = this.realmPathCache.get(r.id);
       if (
         forceAll ||
@@ -604,69 +907,8 @@ export class TacticalAtlasRenderer {
       nextVectors.push({ realmId: r.id, path });
     }
     this.realmVectors = nextVectors;
-
-    const allianceSegments: Array<[number, number, number, number]> = [];
-    const activeSegments: Array<[number, number, number, number]> = [];
-    const breakingSegments: Array<[number, number, number, number]> = [];
-    const declaredSegments: Array<[number, number, number, number]> = [];
-    const warSegments: Array<[number, number, number, number]> = [];
-
-    const pairBorderType = new Map<string, 'ALLY' | 'PACT_ACTIVE' | 'BREAKING' | 'DECLARED' | 'WAR'>();
-    const borderKey = (a: number, b: number) => (a < b ? `${a}:${b}` : `${b}:${a}`);
-
-    for (const pair of engine.diplomaticPairs.values()) {
-      if (pair.state === 'WAR') pairBorderType.set(borderKey(pair.realmA, pair.realmB), 'WAR');
-      else if (pair.state === 'DECLARED') pairBorderType.set(borderKey(pair.realmA, pair.realmB), 'DECLARED');
-    }
-    for (const p of engine.pacts) {
-      pairBorderType.set(borderKey(p.realmA, p.realmB), p.status === 'ACTIVE' ? 'PACT_ACTIVE' : 'BREAKING');
-    }
-    for (const al of engine.alliances) {
-      pairBorderType.set(borderKey(al.realmA, al.realmB), al.status === 'ACTIVE' ? 'ALLY' : 'BREAKING');
-    }
-
-    if (pairBorderType.size > 0) {
-      const pushSegment = (
-        kind: 'ALLY' | 'PACT_ACTIVE' | 'BREAKING' | 'DECLARED' | 'WAR' | undefined,
-        x1: number,
-        y1: number,
-        x2: number,
-        y2: number
-      ) => {
-        if (!kind) return;
-        const seg: [number, number, number, number] = [x1, y1, x2, y2];
-        if (kind === 'ALLY') allianceSegments.push(seg);
-        else if (kind === 'PACT_ACTIVE') activeSegments.push(seg);
-        else if (kind === 'BREAKING') breakingSegments.push(seg);
-        else if (kind === 'DECLARED') declaredSegments.push(seg);
-        else warSegments.push(seg);
-      };
-
-      for (let y = 0; y < gridH - 1; y++) {
-        const row = y * gridW;
-        for (let x = 0; x < gridW - 1; x++) {
-          const o = owner[row + x];
-          if (o === 0) continue;
-
-          const right = owner[row + x + 1];
-          if (right > 0 && right !== o) {
-            pushSegment(pairBorderType.get(borderKey(o, right)), x + 1, y, x + 1, y + 1);
-          }
-          const down = owner[row + gridW + x];
-          if (down > 0 && down !== o) {
-            pushSegment(pairBorderType.get(borderKey(o, down)), x, y + 1, x + 1, y + 1);
-          }
-        }
-      }
-    }
-
-    this.pactBorders = {
-      allianceSegments,
-      activeSegments,
-      breakingSegments,
-      declaredSegments,
-      warSegments,
-    };
+    this.territoryVersion++;
+    this.rebuildDiplomaticBorders(engine);
     engine.territoryDirty = false;
   }
 
@@ -688,11 +930,23 @@ export class TacticalAtlasRenderer {
 
     const gfx = getGraphicsResolutionConfig(this.graphicsResolution);
 
-    if (this.cachedMapId !== engine.map.id) {
-      this.buildMapVectors(engine);
+    if (this.cachedMapId !== engine.map.id || engine.elapsedSec < this.lastElapsedSec - 0.1) {
+      if (this.cachedMapId !== engine.map.id) {
+        this.buildMapVectors(engine);
+      } else {
+        this.realmPathCache.clear();
+        this.prevRealmCounts.fill(0);
+        this.prevRealmHashes.fill(0);
+        this.realmVectors = [];
+        this.viewportMapKey = '';
+        this.territoryVersion++;
+      }
       engine.territoryDirty = true;
+      engine.diplomacyBordersDirty = true;
       this.territoryRebuildTimer = 0;
     }
+    this.lastElapsedSec = engine.elapsedSec;
+
     if (
       (engine.territoryDirty || this.lastSmoothPasses === -1) &&
       (this.territoryRebuildTimer <= 0 || this.realmVectors.length === 0 || engine.phase === 'FOUNDING')
@@ -700,10 +954,9 @@ export class TacticalAtlasRenderer {
       this.rebuildTerritoryVectors(engine);
       const baseInterval = gridW >= 320 ? 0.115 : gridW >= 260 ? 0.085 : 0.055;
       this.territoryRebuildTimer = baseInterval * gfx.rebuildIntervalMult;
+    } else if (engine.diplomacyBordersDirty) {
+      this.rebuildDiplomaticBorders(engine);
     }
-
-    ctx.fillStyle = '#09111E';
-    ctx.fillRect(0, 0, canvasW, canvasH);
 
     let shakeX = 0;
     let shakeY = 0;
@@ -723,141 +976,74 @@ export class TacticalAtlasRenderer {
     const toScreenX = (gx: number) => ox + gx * scale;
     const toScreenY = (gy: number) => oy + gy * scale;
 
+    if (typeof document !== 'undefined') {
+      const targetW = ctx.canvas.width;
+      const targetH = ctx.canvas.height;
+      const vpKey = `${this.cachedMapId}|${this.graphicsResolution}|${targetW}x${targetH}|${canvasW.toFixed(1)}x${canvasH.toFixed(1)}|${camera.cx.toFixed(4)}|${camera.cy.toFixed(4)}|${camera.zoom.toFixed(4)}|${this.territoryVersion}`;
+
+      if (!this.viewportMapCanvas) {
+        this.viewportMapCanvas = document.createElement('canvas');
+      }
+      if (this.viewportMapCanvas.width !== targetW || this.viewportMapCanvas.height !== targetH) {
+        this.viewportMapCanvas.width = targetW;
+        this.viewportMapCanvas.height = targetH;
+        this.viewportMapKey = '';
+      }
+      if (this.viewportMapKey !== vpKey) {
+        const vpCtx = this.viewportMapCanvas.getContext('2d');
+        if (vpCtx) {
+          vpCtx.setTransform(targetW / Math.max(1, canvasW), 0, 0, targetH / Math.max(1, canvasH), 0, 0);
+          this.drawStaticMapStack(vpCtx, canvasW, canvasH, engine, rawOx, rawOy, scale, camera.zoom);
+          this.viewportMapKey = vpKey;
+        }
+      }
+      ctx.fillStyle = '#09111E';
+      ctx.fillRect(0, 0, canvasW, canvasH);
+      ctx.drawImage(this.viewportMapCanvas, shakeX, shakeY, canvasW, canvasH);
+    } else {
+      this.drawStaticMapStack(ctx, canvasW, canvasH, engine, ox, oy, scale, camera.zoom);
+    }
+
     ctx.save();
     ctx.beginPath();
     ctx.rect(ox, oy, gridW * scale, gridH * scale);
     ctx.clip();
 
-    // 1. Real Latitude/Longitude Atlas Graticule
-    this.renderGeoGraticule(ctx, engine, ox, oy, scale);
-
-    // 2. Pure Resolution-Independent Vector Geography & Territories (Razor-Sharp at 1x–6.5x Zoom!)
-    ctx.save();
-    ctx.translate(ox, oy);
-    ctx.scale(scale, scale);
-
-    if (this.clipPath) {
-      ctx.clip(this.clipPath);
-    }
-
-    const bathyScale = gridW / 200;
-    ctx.lineJoin = 'round';
-    ctx.lineCap = 'round';
-
-    // 2a. Coastal bathymetry depth rings (scaled by Graphics Resolution quality)
-    if (gfx.bathyPasses >= 2) {
-      ctx.strokeStyle = 'rgba(19, 38, 66, 0.72)';
-      ctx.lineWidth = Math.max(3.6 / bathyScale, 16 / scale);
-      ctx.stroke(this.landPath);
-    }
-    if (gfx.bathyPasses >= 1) {
-      ctx.strokeStyle = 'rgba(28, 55, 92, 0.76)';
-      ctx.lineWidth = Math.max(1.7 / bathyScale, 6.5 / scale);
-      ctx.stroke(this.landPath);
-    }
-
-    // 2b. Crisp vector landmass fill
-    ctx.fillStyle = '#1D2939';
-    ctx.fill(this.landPath, 'evenodd');
-
-    // 2c. Clipped vector biomes, territories, borders & rivers inside exact coastline
-    ctx.save();
-    ctx.clip(this.landPath, 'evenodd');
-
-    if (this.forestsCombinedPath) {
-      ctx.fillStyle = '#18352E';
-      ctx.fill(this.forestsCombinedPath);
-      if (gfx.showCoastalHalo) {
-        ctx.strokeStyle = 'rgba(52, 211, 153, 0.14)';
-        ctx.lineWidth = 0.9 / scale;
-        ctx.stroke(this.forestsCombinedPath);
+    // Draw dynamic diplomatic border highlights (war, declared war countdown, active/breaking pacts & alliances)
+    const pb = this.pactBorderPaths;
+    if (pb.war || pb.alliance || pb.active || pb.declared || pb.breaking) {
+      ctx.save();
+      ctx.translate(ox, oy);
+      ctx.scale(scale, scale);
+      if (this.clipPath) {
+        ctx.clip(this.clipPath);
       }
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+
+      const strokeBorderPath = (
+        path: Path2D | null,
+        style: string,
+        width: number,
+        dash: number[] = []
+      ) => {
+        if (!path) return;
+        ctx.strokeStyle = style;
+        ctx.lineWidth = width;
+        ctx.setLineDash(dash);
+        ctx.stroke(path);
+        if (dash.length > 0) ctx.setLineDash([]);
+      };
+
+      const pulse = 0.55 + 0.45 * Math.sin(this.time * 10);
+      strokeBorderPath(pb.war, 'rgba(239, 68, 68, 0.85)', 2.5 / scale);
+      strokeBorderPath(pb.alliance, '#10B981', 3.0 / scale);
+      strokeBorderPath(pb.alliance, 'rgba(251, 191, 36, 0.85)', 1.8 / scale, [5 / scale, 5 / scale]);
+      strokeBorderPath(pb.active, '#34D399', 2.8 / scale, [4 / scale, 4 / scale]);
+      strokeBorderPath(pb.declared, `rgba(245, 158, 11, ${pulse.toFixed(2)})`, 3.2 / scale);
+      strokeBorderPath(pb.breaking, `rgba(239, 68, 68, ${pulse.toFixed(2)})`, 3.4 / scale);
+      ctx.restore();
     }
-
-    if (this.highlandsCombinedPath) {
-      ctx.fillStyle = '#2B3A50';
-      ctx.fill(this.highlandsCombinedPath);
-      if (gfx.showCoastalHalo) {
-        ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
-        ctx.lineWidth = 1.0 / scale;
-        ctx.stroke(this.highlandsCombinedPath);
-      }
-    }
-
-    if (gfx.showMountainChevrons && this.mountainChevronsPath) {
-      ctx.strokeStyle = 'rgba(203, 213, 225, 0.28)';
-      ctx.lineWidth = 1.05 / scale;
-      ctx.stroke(this.mountainChevronsPath);
-    }
-
-    // Realm vector territory fills & crisp zoom-invariant borders
-    const borderW = (gridW >= 320 ? 1.55 : 1.85) / scale;
-    for (const rv of this.realmVectors) {
-      const realm = engine.getRealm(rv.realmId);
-      if (!realm || !realm.alive) continue;
-
-      const [r, g, b] = realm.color.fillRgb;
-      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, 0.52)`;
-      ctx.fill(rv.path, 'evenodd');
-
-      ctx.strokeStyle = realm.color.border;
-      ctx.lineWidth = borderW;
-      ctx.stroke(rv.path);
-    }
-
-    // Real-world vector rivers (single Path2D stroke)
-    if (this.riversCombinedPath) {
-      ctx.strokeStyle = 'rgba(56, 152, 224, 0.44)';
-      ctx.lineWidth = 1.35 / scale;
-      ctx.stroke(this.riversCombinedPath);
-    }
-
-    ctx.restore();
-
-    // 2d. Razor-sharp shoreline vector highlight
-    if (gfx.showCoastalHalo) {
-      ctx.strokeStyle = 'rgba(148, 197, 255, 0.42)';
-      ctx.lineWidth = 1.15 / scale;
-      ctx.stroke(this.landPath);
-    }
-
-    const strokeBorderGroup = (
-      segments: Array<[number, number, number, number]>,
-      style: string,
-      width: number,
-      dash: number[] = []
-    ) => {
-      if (segments.length === 0) return;
-      ctx.beginPath();
-      for (const [x1, y1, x2, y2] of segments) {
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(x2, y2);
-      }
-      ctx.strokeStyle = style;
-      ctx.lineWidth = width;
-      ctx.setLineDash(dash);
-      ctx.stroke();
-      if (dash.length > 0) ctx.setLineDash([]);
-    };
-
-    const pulse = 0.55 + 0.45 * Math.sin(this.time * 10);
-    strokeBorderGroup(this.pactBorders.warSegments, 'rgba(239, 68, 68, 0.85)', 2.5 / scale);
-    strokeBorderGroup(this.pactBorders.allianceSegments, '#10B981', 3.0 / scale);
-    strokeBorderGroup(
-      this.pactBorders.allianceSegments,
-      'rgba(251, 191, 36, 0.85)',
-      1.8 / scale,
-      [5 / scale, 5 / scale]
-    );
-    strokeBorderGroup(this.pactBorders.activeSegments, '#34D399', 2.8 / scale, [4 / scale, 4 / scale]);
-    strokeBorderGroup(this.pactBorders.declaredSegments, `rgba(245, 158, 11, ${pulse.toFixed(2)})`, 3.2 / scale);
-    strokeBorderGroup(this.pactBorders.breakingSegments, `rgba(239, 68, 68, ${pulse.toFixed(2)})`, 3.4 / scale);
-
-    ctx.restore();
-
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.2)';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(ox + 0.5, oy + 0.5, gridW * scale - 1, gridH * scale - 1);
 
     // 3. Highlight valid coastal tiles in PORT mode
     if (engine.phase === 'PLAYING' && interaction.commandMode === 'PORT') {
@@ -1000,18 +1186,19 @@ export class TacticalAtlasRenderer {
 
       // Animated directional chevron pulses marching along the spine
       ctx.setLineDash([]);
+      ctx.lineDashOffset = 0;
       const spacing = 22;
       const phaseOffset = (this.time * 36) % spacing;
       ctx.strokeStyle = isPlayer ? 'rgba(252, 211, 77, 0.85)' : 'rgba(252, 165, 165, 0.65)';
       ctx.lineWidth = 1.8;
+      const ch = Math.min(7, halfW * 0.45);
+      ctx.beginPath();
       for (let d = phaseOffset; d < len - 10; d += spacing) {
-        const ch = Math.min(7, halfW * 0.45);
-        ctx.beginPath();
         ctx.moveTo(d - ch * 0.7, -ch);
         ctx.lineTo(d + ch * 0.6, 0);
         ctx.lineTo(d - ch * 0.7, ch);
-        ctx.stroke();
       }
+      ctx.stroke();
 
       // Spearhead arrowhead at corridor tip
       const head = Math.min(13, halfW * 0.75 + 4);
@@ -1064,30 +1251,36 @@ export class TacticalAtlasRenderer {
     ctx.fillStyle = 'rgba(148, 163, 184, 0.34)';
 
     const firstLon = Math.ceil(bounds.lonMin / stepDeg) * stepDeg;
+    const firstLat = Math.ceil(bounds.latMin / stepDeg) * stepDeg;
+
+    ctx.beginPath();
     for (let lon = firstLon; lon < bounds.lonMax; lon += stepDeg) {
       const [gx] = projectLonLat(lon, bounds.latMax, bounds, gridW, gridH);
       const sx = ox + gx * scale;
-      ctx.beginPath();
       ctx.moveTo(sx, oy);
       ctx.lineTo(sx, oy + gridH * scale);
-      ctx.stroke();
-
-      const label = lon === 0 ? '0°' : lon > 0 ? `${lon}°E` : `${Math.abs(lon)}°W`;
-      ctx.textAlign = 'center';
-      ctx.fillText(label, sx, oy + gridH * scale - 6);
     }
-
-    const firstLat = Math.ceil(bounds.latMin / stepDeg) * stepDeg;
     for (let lat = firstLat; lat < bounds.latMax; lat += stepDeg) {
       const [, gy] = projectLonLat(bounds.lonMin, lat, bounds, gridW, gridH);
       const sy = oy + gy * scale;
-      ctx.beginPath();
       ctx.moveTo(ox, sy);
       ctx.lineTo(ox + gridW * scale, sy);
-      ctx.stroke();
+    }
+    ctx.stroke();
 
+    ctx.textAlign = 'center';
+    for (let lon = firstLon; lon < bounds.lonMax; lon += stepDeg) {
+      const [gx] = projectLonLat(lon, bounds.latMax, bounds, gridW, gridH);
+      const sx = ox + gx * scale;
+      const label = lon === 0 ? '0°' : lon > 0 ? `${lon}°E` : `${Math.abs(lon)}°W`;
+      ctx.fillText(label, sx, oy + gridH * scale - 6);
+    }
+
+    ctx.textAlign = 'left';
+    for (let lat = firstLat; lat < bounds.latMax; lat += stepDeg) {
+      const [, gy] = projectLonLat(bounds.lonMin, lat, bounds, gridW, gridH);
+      const sy = oy + gy * scale;
       const label = lat === 0 ? '0°' : lat > 0 ? `${lat}°N` : `${Math.abs(lat)}°S`;
-      ctx.textAlign = 'left';
       ctx.fillText(label, ox + 6, sy - 4);
     }
     ctx.restore();
@@ -1100,30 +1293,40 @@ export class TacticalAtlasRenderer {
     oy: number,
     scale: number
   ): void {
-    const pulse = 0.48 + 0.35 * Math.sin(this.time * 5.2);
-    ctx.fillStyle = `rgba(56, 189, 248, ${pulse.toFixed(2)})`;
-    const isCoast = engine.map.isCoast;
-    const owner = engine.owner;
     const gridW = engine.gridW;
     const gridH = engine.gridH;
-
-    for (let gy = 0; gy < gridH; gy++) {
-      const row = gy * gridW;
-      for (let gx = 0; gx < gridW; gx++) {
-        const idx = row + gx;
-        if (owner[idx] === 1 && isCoast[idx] === 1) {
-          ctx.beginPath();
-          ctx.arc(
-            ox + (gx + 0.5) * scale,
-            oy + (gy + 0.5) * scale,
-            Math.max(2.2, scale * 0.52),
-            0,
-            Math.PI * 2
-          );
-          ctx.fill();
+    if (this.playerCoastVersion !== this.territoryVersion) {
+      const isCoast = engine.map.isCoast;
+      const owner = engine.owner;
+      const cells: number[] = [];
+      for (let gy = 0; gy < gridH; gy++) {
+        const row = gy * gridW;
+        for (let gx = 0; gx < gridW; gx++) {
+          const idx = row + gx;
+          if (owner[idx] === 1 && isCoast[idx] === 1) {
+            cells.push(idx);
+          }
         }
       }
+      this.playerCoastCells = Int32Array.from(cells);
+      this.playerCoastVersion = this.territoryVersion;
     }
+
+    if (this.playerCoastCells.length === 0) return;
+
+    const pulse = 0.48 + 0.35 * Math.sin(this.time * 5.2);
+    ctx.fillStyle = `rgba(56, 189, 248, ${pulse.toFixed(2)})`;
+    const r = Math.max(2.2, scale * 0.52);
+
+    ctx.beginPath();
+    for (let i = 0; i < this.playerCoastCells.length; i++) {
+      const idx = this.playerCoastCells[i];
+      const sx = ox + ((idx % gridW) + 0.5) * scale;
+      const sy = oy + (((idx / gridW) | 0) + 0.5) * scale;
+      ctx.moveTo(sx + r, sy);
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+    }
+    ctx.fill();
   }
 
   private renderTacticalRings(
@@ -1196,7 +1399,7 @@ export class TacticalAtlasRenderer {
       const ownerRealm = ownerId > 0 ? engine.getRealm(ownerId) : undefined;
       const sx = toScreenX(node.x + 0.5);
       const sy = toScreenY(node.y + 0.5);
-      const isHovered = hover !== null && Math.hypot(hover.x - node.x, hover.y - node.y) <= 2.4;
+      const isHovered = hover !== null && Math.hypot(hover.x - node.x, hover.y - node.y) <= 2.4 * (engine.gridW / 200);
       const accent =
         node.type === 'TRADE_PORT'
           ? '#F59E0B'
@@ -1767,6 +1970,7 @@ export class TacticalAtlasRenderer {
     scale: number
   ): void {
     const pulse = 0.5 + 0.5 * Math.sin(this.time * 10);
+    const r = Math.max(2, scale * 0.36);
     for (const off of engine.offensives) {
       if (off.frontierCells.length === 0) continue;
       const attacker = engine.getRealm(off.attackerId);
@@ -1777,14 +1981,15 @@ export class TacticalAtlasRenderer {
         : `rgba(248, 250, 252, ${(0.28 + pulse * 0.3).toFixed(2)})`;
 
       const stride = Math.max(1, Math.floor(off.frontierCells.length / 26));
+      ctx.beginPath();
       for (let i = 0; i < off.frontierCells.length; i += stride) {
         const idx = off.frontierCells[i];
         const sx = toScreenX((idx % engine.gridW) + 0.5);
         const sy = toScreenY(((idx / engine.gridW) | 0) + 0.5);
-        ctx.beginPath();
-        ctx.arc(sx, sy, Math.max(2, scale * 0.36), 0, Math.PI * 2);
-        ctx.fill();
+        ctx.moveTo(sx + r, sy);
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
       }
+      ctx.fill();
     }
   }
 
@@ -1834,6 +2039,7 @@ export class TacticalAtlasRenderer {
               : 'rgba(52, 211, 153, 0.52)';
         ctx.stroke();
         ctx.setLineDash([]);
+        ctx.lineDashOffset = 0;
       }
 
       // 2. March Order Arrow (for player regiments or AI regiments in battle)
@@ -1858,6 +2064,7 @@ export class TacticalAtlasRenderer {
                   : 'rgba(96, 165, 250, 0.65)';
           ctx.stroke();
           ctx.setLineDash([]);
+          ctx.lineDashOffset = 0;
 
           // Destination chevron/reticle
           const angle = Math.atan2(ty - sy, tx - sx);
@@ -2030,9 +2237,12 @@ export class TacticalAtlasRenderer {
     toScreenY: (y: number) => number,
     _scale: number
   ): void {
-    const leader = engine.realms
-      .filter((r) => r.alive)
-      .sort((a, b) => b.tileCount - a.tileCount)[0];
+    let leader: Realm | undefined;
+    for (const r of engine.realms) {
+      if (r.alive && (!leader || r.tileCount > leader.tileCount)) {
+        leader = r;
+      }
+    }
 
     for (const r of engine.realms) {
       if (!r.alive || r.tileCount < 22) continue;
@@ -2062,17 +2272,17 @@ export class TacticalAtlasRenderer {
       if (!r.isPlayer && engine.phase === 'PLAYING') {
         const alliance = engine.getAllianceBetween(1, r.id);
         const pact = engine.getPactBetween(1, r.id);
-        const pair = engine.getPairState(1, r.id);
+        const pair = engine.diplomaticPairs.get(pairKey(1, r.id));
         const inCoalition = engine.coalitions.some(
           (c) => c.targetRealmId === 1 && c.memberRealmIds.includes(r.id)
         );
         let badgeText = '';
         let badgeColor = '#94A3B8';
 
-        if (pair.state === 'WAR') {
+        if (pair?.state === 'WAR') {
           badgeText = 'WAR';
           badgeColor = '#F87171';
-        } else if (pair.state === 'DECLARED') {
+        } else if (pair?.state === 'DECLARED') {
           badgeText = `WAR ${Math.ceil(pair.countdownSec)}s`;
           badgeColor = '#FBBF24';
         } else if (alliance) {
@@ -2087,7 +2297,7 @@ export class TacticalAtlasRenderer {
               ? `PACT ${Math.ceil(pact.remainingSec)}s`
               : `BREAK ${Math.ceil(pact.breakCountdown)}s`;
           badgeColor = pact.status === 'ACTIVE' ? '#34D399' : '#F87171';
-        } else if (pair.state === 'TRUCE') {
+        } else if (pair?.state === 'TRUCE') {
           badgeText = `TRUCE ${Math.ceil(pair.truceRemainingSec)}s`;
           badgeColor = '#38BDF8';
         }
@@ -2444,6 +2654,7 @@ export class TacticalAtlasRenderer {
           ctx.lineWidth = targets.length > 1 ? 1.5 : 1.8;
           ctx.stroke();
           ctx.setLineDash([]);
+          ctx.lineDashOffset = 0;
 
           ctx.strokeStyle = '#FCD34D';
           ctx.lineWidth = 1.5;
@@ -2476,7 +2687,18 @@ export class TacticalAtlasRenderer {
 
       const idx = target.y * engine.gridW + target.x;
       const targetOwnerId = engine.owner[idx];
-      const frontier = engine.findBorderCells(1, targetOwnerId);
+      const spatial = engine.getCachedSpatialData();
+      let frontier: number[];
+      if (targetOwnerId === 0) {
+        frontier = spatial.neutralBordersByRealm.get(1) ?? [];
+      } else {
+        const pairList = spatial.rivalBordersByPair.get(`1:${targetOwnerId}`);
+        frontier = !pairList
+          ? []
+          : pairList.length < 480
+            ? pairList
+            : engine.findBorderCells(1, targetOwnerId);
+      }
 
       const tx = toScreenX(target.x + 0.5);
       const ty = toScreenY(target.y + 0.5);
@@ -2492,16 +2714,19 @@ export class TacticalAtlasRenderer {
         const maxDraw = 80;
         const step = Math.max(1, Math.floor(frontier.length / maxDraw));
         const r = Math.max(2.1, scale * 0.42);
+        ctx.beginPath();
         for (let i = 0; i < frontier.length; i += step) {
           const fIdx = frontier[i];
           const fx = fIdx % engine.gridW;
           const fy = (fIdx / engine.gridW) | 0;
           // Prioritize highlighting border cells closer to the cursor
           if (frontier.length > 45 && Math.hypot(fx - target.x, fy - target.y) > 22) continue;
-          ctx.beginPath();
-          ctx.arc(toScreenX(fx + 0.5), toScreenY(fy + 0.5), r, 0, Math.PI * 2);
-          ctx.fill();
+          const sx = toScreenX(fx + 0.5);
+          const sy = toScreenY(fy + 0.5);
+          ctx.moveTo(sx + r, sy);
+          ctx.arc(sx, sy, r, 0, Math.PI * 2);
         }
+        ctx.fill();
 
         // Crisp tactical target reticle at resolved invasion focus point
         const color = targetOwnerId === 0 ? '#38BDF8' : '#E5A93C';
@@ -2552,6 +2777,10 @@ export class TacticalAtlasRenderer {
     if (dbg.showHitboxes) {
       ctx.setLineDash([3, 3]);
       ctx.lineWidth = 1.2;
+      const unit = Math.max(4.6, Math.min(10, scale * 0.82));
+      const structR = Math.max(15, unit * 1.15 + 5);
+      const townR = Math.max(14, unit * 1.15 + 4);
+      const corridorHalfW = Math.max(12, CORRIDOR_WIDTH * 0.52 * scale + 3);
 
       for (const reg of engine.regiments) {
         if (reg.ownerId !== 1) continue;
@@ -2565,11 +2794,20 @@ export class TacticalAtlasRenderer {
         if (s.ownerId !== 1) continue;
         const sx = toScreenX(s.x + 0.5);
         const sy = toScreenY(s.y + 0.5);
-        if (s.type === 'GARRISON' || s.type === 'PORT') {
-          ctx.strokeStyle =
-            s.type === 'GARRISON' ? 'rgba(52, 211, 153, 0.85)' : 'rgba(56, 189, 248, 0.85)';
+        if (s.type === 'GARRISON') {
+          ctx.strokeStyle = 'rgba(52, 211, 153, 0.85)';
           ctx.beginPath();
-          ctx.arc(sx, sy, 18, 0, Math.PI * 2);
+          ctx.arc(sx, sy + 2, structR, 0, Math.PI * 2);
+          ctx.stroke();
+        } else if (s.type === 'PORT') {
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
+          ctx.beginPath();
+          ctx.arc(sx, sy, structR, 0, Math.PI * 2);
+          ctx.stroke();
+        } else if (s.type === 'TOWN' || s.type === 'CAPITAL') {
+          ctx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
+          ctx.beginPath();
+          ctx.arc(sx, sy, townR, 0, Math.PI * 2);
           ctx.stroke();
         }
         if (s.type === 'PORT' && s.rallyX !== null && s.rallyY !== null) {
@@ -2594,7 +2832,7 @@ export class TacticalAtlasRenderer {
         ctx.translate(sx, sy);
         ctx.rotate(Math.atan2(ey - sy, ex - sx));
         ctx.strokeStyle = 'rgba(251, 191, 36, 0.72)';
-        ctx.strokeRect(0, -16, len, 32);
+        ctx.strokeRect(0, -corridorHalfW, len, corridorHalfW * 2);
         ctx.restore();
       }
       ctx.setLineDash([]);
@@ -2662,6 +2900,7 @@ export class TacticalAtlasRenderer {
           ctx.lineTo(fx, fy);
           ctx.stroke();
           ctx.setLineDash([]);
+          ctx.lineDashOffset = 0;
           ctx.fillStyle = postureColor;
           ctx.beginPath();
           ctx.arc(fx, fy, 3.2, 0, Math.PI * 2);
@@ -2701,32 +2940,34 @@ export class TacticalAtlasRenderer {
 
     if (dbg.showGridCoords && interaction.hoverCell) {
       const { x, y } = interaction.hoverCell;
-      const idx = y * engine.gridW + x;
-      const terr = engine.map.terrain[idx] as TerrainType;
-      const ownerId = engine.owner[idx];
-      const ownerName = ownerId === 0 ? 'Neutral' : (engine.getRealm(ownerId)?.name ?? `#${ownerId}`);
-      const def = engine.getCellDefenseMultiplier(idx, ownerId);
-      const sx = toScreenX(x + 0.5);
-      const sy = toScreenY(y + 0.5);
+      if (x >= 0 && x < engine.gridW && y >= 0 && y < engine.gridH) {
+        const idx = y * engine.gridW + x;
+        const terr = engine.map.terrain[idx] as TerrainType;
+        const ownerId = engine.owner[idx];
+        const ownerName = ownerId === 0 ? 'Neutral' : (engine.getRealm(ownerId)?.name ?? `#${ownerId}`);
+        const def = engine.getCellDefenseMultiplier(idx, ownerId);
+        const sx = toScreenX(x + 0.5);
+        const sy = toScreenY(y + 0.5);
 
-      // Highlight exact hovered grid cell
-      ctx.strokeStyle = 'rgba(252, 211, 77, 0.85)';
-      ctx.lineWidth = 1.2;
-      ctx.strokeRect(toScreenX(x), toScreenY(y), scale, scale);
+        // Highlight exact hovered grid cell
+        ctx.strokeStyle = 'rgba(252, 211, 77, 0.85)';
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(toScreenX(x), toScreenY(y), scale, scale);
 
-      const line = `(${x},${y}) · ${TERRAIN_INFO[terr].label} · ${ownerName} · ${def.total.toFixed(2)}x DEF`;
-      ctx.font = '600 10px "JetBrains Mono", monospace';
-      const w = ctx.measureText(line).width + 14;
-      const bx = sx + 14;
-      const by = sy - 24;
-      ctx.fillStyle = 'rgba(9, 17, 30, 0.92)';
-      ctx.strokeStyle = 'rgba(229, 169, 60, 0.55)';
-      ctx.lineWidth = 1;
-      ctx.fillRect(bx, by, w, 19);
-      ctx.strokeRect(bx, by, w, 19);
-      ctx.textAlign = 'left';
-      ctx.fillStyle = '#FDE68A';
-      ctx.fillText(line, bx + 7, by + 13);
+        const line = `(${x},${y}) · ${TERRAIN_INFO[terr].label} · ${ownerName} · ${def.total.toFixed(2)}x DEF`;
+        ctx.font = '600 10px "JetBrains Mono", monospace';
+        const w = ctx.measureText(line).width + 14;
+        const bx = sx + 14;
+        const by = sy - 24;
+        ctx.fillStyle = 'rgba(9, 17, 30, 0.92)';
+        ctx.strokeStyle = 'rgba(229, 169, 60, 0.55)';
+        ctx.lineWidth = 1;
+        ctx.fillRect(bx, by, w, 19);
+        ctx.strokeRect(bx, by, w, 19);
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#FDE68A';
+        ctx.fillText(line, bx + 7, by + 13);
+      }
     }
 
     ctx.restore();

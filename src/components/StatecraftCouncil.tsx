@@ -45,6 +45,8 @@ interface StatecraftCouncilProps {
   onSelectCivic: (id: CivicId) => void;
   onTogglePolicy: (id: PolicyId) => void;
   onDiplomacyAction: (realmId: number, action: DiplomacyActionType) => void;
+  onRequestDeclareWar: (realmId: number) => void;
+  onBreakPact: (pactId: number) => void;
   onCallAllyOffensive: (allyId: number, enemyId: number) => void;
 }
 
@@ -89,7 +91,7 @@ const RELATION_STYLE: Record<
   Hostile: 'text-rose-300 border-rose-500/40 bg-rose-950/50',
 };
 
-export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
+export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = React.memo(({
   open,
   activeTab,
   onChangeTab,
@@ -99,10 +101,16 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
   onSelectCivic,
   onTogglePolicy,
   onDiplomacyAction,
+  onRequestDeclareWar,
+  onBreakPact,
   onCallAllyOffensive,
 }) => {
   if (!open || !hud.player) return null;
   const p = hud.player;
+  const freeInf = hud.godModeFlags.infiniteGold;
+  const forceAccept = hud.godModeFlags.forceAcceptPacts;
+  const activeWars = hud.wars.filter((w) => w.state === 'WAR');
+  const pactByOtherId = new Map(hud.pacts.map((pk) => [pk.otherId, pk]));
   const stabStyle = STABILITY_STYLES[p.stabilityTier];
   const openPolicySlots = Math.max(0, p.policySlots - p.activePolicies.length);
 
@@ -447,7 +455,7 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
                   <p className="text-xs text-slate-400 leading-snug">
                     {p.overSettlementCap > 0
                       ? `Exceeding Settlement Limit drains -${(p.overSettlementCap * 0.52).toFixed(2)} Stability/s. Adopt Civics or slot Crown Administration to raise your cap.`
-                      : 'Expand your Settlement Limit through Civics (Feudal Charters, Provincial Estates) and Social Policies.'}
+                      : 'Expand your Settlement Limit through Civics (Feudal Charters, Provincial Estates, Sovereign Code) and Social Policies.'}
                   </p>
                 </div>
               </div>
@@ -576,7 +584,7 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
               ) : (
                 <div className="space-y-2.5">
                   {hud.diplomacy.map((entry) => {
-                    const activePactObj = hud.pacts.find((pk) => pk.otherId === entry.realmId);
+                    const activePactObj = pactByOtherId.get(entry.realmId);
                     const isAtWar = entry.diplomaticState === 'WAR';
                     const isDeclared = entry.diplomaticState === 'DECLARED';
                     const isTruce = entry.diplomaticState === 'TRUCE';
@@ -590,29 +598,42 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
                       isDeclared ||
                       (isTruce && entry.truceReason === 'PACT_ENDED');
 
-                    const canExchange = p.influence >= DIPLOMACY_ACTION_COSTS.CULTURAL_EXCHANGE;
-                    const canCharter =
-                      p.influence >= DIPLOMACY_ACTION_COSTS.TRADE_CHARTER && !entry.hasTradeCharter;
-                    const canPact =
-                      p.influence >= DIPLOMACY_ACTION_COSTS.FORMAL_PACT &&
-                      !entry.hasPact &&
-                      !entry.pactBreaking &&
+                    const canExchange =
                       !isAtWar &&
                       !isDeclared &&
-                      hud.pactsCount < MAX_PLAYER_PACTS;
-                    const canAlliance =
-                      p.influence >= DIPLOMACY_ACTION_COSTS.FORM_ALLIANCE &&
+                      (freeInf || p.influence >= DIPLOMACY_ACTION_COSTS.CULTURAL_EXCHANGE);
+                    const canCharter =
+                      !isAtWar &&
+                      !isDeclared &&
+                      !entry.hasTradeCharter &&
+                      (freeInf || p.influence >= DIPLOMACY_ACTION_COSTS.TRADE_CHARTER);
+                    const canPact =
+                      (freeInf || p.influence >= DIPLOMACY_ACTION_COSTS.FORMAL_PACT) &&
+                      !entry.hasPact &&
+                      !entry.pactBreaking &&
                       !entry.hasAlliance &&
                       !entry.allianceBreaking &&
                       !isAtWar &&
                       !isDeclared &&
-                      entry.relation >= ALLIANCE_MIN_RELATION &&
+                      hud.pactsCount < MAX_PLAYER_PACTS;
+                    const canAlliance =
+                      (freeInf || p.influence >= DIPLOMACY_ACTION_COSTS.FORM_ALLIANCE) &&
+                      !entry.hasAlliance &&
+                      !entry.allianceBreaking &&
+                      !isAtWar &&
+                      !isDeclared &&
+                      (entry.relation >= ALLIANCE_MIN_RELATION || forceAccept) &&
                       hud.alliancesCount < MAX_PLAYER_ALLIANCES;
                     const canClaim =
-                      p.influence >= DIPLOMACY_ACTION_COSTS.FABRICATE_CLAIM && !entry.hasClaim;
-                    const canUnrest = p.influence >= DIPLOMACY_ACTION_COSTS.INCITE_UNREST;
-                    const canCallAlly = p.influence >= DIPLOMACY_ACTION_COSTS.CALL_ALLY_OFFENSIVE;
-                    const activeWars = hud.wars.filter((w) => w.state === 'WAR');
+                      (freeInf || p.influence >= DIPLOMACY_ACTION_COSTS.FABRICATE_CLAIM) &&
+                      !entry.hasClaim;
+                    const canUnrest =
+                      freeInf || p.influence >= DIPLOMACY_ACTION_COSTS.INCITE_UNREST;
+                    const canCallAlly =
+                      freeInf || p.influence >= DIPLOMACY_ACTION_COSTS.CALL_ALLY_OFFENSIVE;
+                    const callableWars = activeWars.filter((w) =>
+                      entry.callableWarEnemyIds.includes(w.otherId)
+                    );
 
                     return (
                       <div
@@ -729,21 +750,32 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
                           )}
                           {!isBlockedFromWar && (
                             <button
-                              onClick={() => onDiplomacyAction(entry.realmId, 'DECLARE_WAR')}
+                              onClick={() => onRequestDeclareWar(entry.realmId)}
                               className="px-2.5 py-1 rounded text-[11px] font-semibold border border-red-500/50 bg-red-950/45 text-red-200 hover:bg-red-900/55 cursor-pointer"
                               title="Declare war with normal countdown (no Claim costs -10 global Relations & Reputation)"
                             >
                               Declare War (Free)
                             </button>
                           )}
-                          {entry.hasPact && activePactObj?.expiringSoon && (
-                            <button
-                              onClick={() => onDiplomacyAction(entry.realmId, 'RENEW_PACT')}
-                              className="px-2.5 py-1 rounded text-[11px] font-semibold border border-emerald-400/55 bg-emerald-950/55 text-emerald-200 hover:bg-emerald-900/60 cursor-pointer"
-                              title="Extend this expiring Pact by 3 minutes (+8 Relations)"
-                            >
-                              Renew Pact (Free)
-                            </button>
+                          {entry.hasPact && activePactObj && (
+                            <>
+                              {activePactObj.expiringSoon && (
+                                <button
+                                  onClick={() => onDiplomacyAction(entry.realmId, 'RENEW_PACT')}
+                                  className="px-2.5 py-1 rounded text-[11px] font-semibold border border-emerald-400/55 bg-emerald-950/55 text-emerald-200 hover:bg-emerald-900/60 cursor-pointer"
+                                  title="Extend this expiring Pact by 3 minutes (+10 Relations)"
+                                >
+                                  Renew Pact (Free)
+                                </button>
+                              )}
+                              <button
+                                onClick={() => onBreakPact(activePactObj.id)}
+                                className="px-2.5 py-1 rounded text-[11px] font-medium border border-red-500/40 bg-red-950/40 text-red-200 hover:bg-red-900/50 cursor-pointer"
+                                title="Issue break notice on this Non-Aggression Pact"
+                              >
+                                Break Pact
+                              </button>
+                            </>
                           )}
                           <button
                             disabled={!canExchange}
@@ -787,7 +819,7 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
                               >
                                 Break Alliance
                               </button>
-                              {activeWars.map((w) => (
+                              {callableWars.map((w) => (
                                 <button
                                   key={`cta-${entry.realmId}-${w.otherId}`}
                                   disabled={!canCallAlly}
@@ -938,4 +970,5 @@ export const StatecraftCouncil: React.FC<StatecraftCouncilProps> = ({
       </div>
     </div>
   );
-};
+});
+StatecraftCouncil.displayName = 'StatecraftCouncil';

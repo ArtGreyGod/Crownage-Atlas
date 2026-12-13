@@ -36,6 +36,7 @@ import {
   ActiveNarrativeEvent,
   AI_COLORS,
   AIPersonality,
+  ALL_MAPS,
   ALLIANCE_BREAK_RELATION,
   ALLIANCE_BREAK_WARNING_SEC,
   ALLIANCE_MIN_RELATION,
@@ -97,6 +98,7 @@ import {
   PACT_EXPIRY_NOTICE_SEC,
   Particle,
   PEACE_TRUCE_SEC,
+  PendingWarConfirmation,
   PLAYER_COLOR,
   PolicyId,
   QueuedAttackOrder,
@@ -157,7 +159,7 @@ export function pointToSegmentDist(
 }
 
 export class GameEngine {
-  public map: GeneratedMap;
+  public map!: GeneratedMap;
   public mapId: MapId = 'iberian_strait';
   public difficultyId: DifficultyId = 'lord';
   public diffConfig: DifficultyConfig = DIFFICULTIES[1];
@@ -169,12 +171,17 @@ export class GameEngine {
   public gridH = GRID_H;
   public totalCells = GRID_W * GRID_H;
 
-  // Grid ownership & cached fort aura
+  // Grid ownership & cached defense auras
   public owner: Uint8Array = new Uint8Array(GRID_W * GRID_H);
   public fortOwnerMask: Uint8Array = new Uint8Array(GRID_W * GRID_H);
+  public outpostOwnerMask: Uint8Array = new Uint8Array(GRID_W * GRID_H);
+  public mintOwnerMask: Uint8Array = new Uint8Array(GRID_W * GRID_H);
+  private fortAuraDirty = false;
   public territoryDirty = true;
+  public diplomacyBordersDirty = true;
 
   public realms: Realm[] = [];
+  private realmById = new Map<number, Realm>();
   public structures: Structure[] = [];
   public regiments: Regiment[] = [];
   public corridors: AssaultCorridor[] = [];
@@ -187,6 +194,7 @@ export class GameEngine {
   public particles: Particle[] = [];
 
   public elapsedSec = 0;
+  public stageElapsedSec = 0;
   public simSpeed = 1;
   public selectedPortId: number | null = null;
   public selectedTownId: number | null = null;
@@ -266,6 +274,18 @@ export class GameEngine {
   private aiDiplomacyTimer = 0;
   private diplomaticDispatchSeq = 1;
   private diplomacyLogSeq = 1;
+  private relationDriftAccum = 0;
+  private legacyCheckAccum = 0;
+  private unreachableCaravanPairs = new Set<number>();
+  private centroidSumX = new Float64Array(256);
+  private centroidSumY = new Float64Array(256);
+  private centroidCount = new Int32Array(256);
+  private simNodeGoldSum = new Float64Array(256);
+  private simNodeCount = new Int32Array(256);
+  private simMarketCount = new Int32Array(256);
+  private simGranaryCount = new Int32Array(256);
+  private simMintCount = new Int32Array(256);
+  private simRegUpkeepBase = new Float64Array(256);
 
   constructor(mapId: MapId = 'iberian_strait', difficultyId: DifficultyId = 'lord', seed?: number) {
     this.mapId = mapId;
@@ -274,7 +294,6 @@ export class GameEngine {
     if (seed !== undefined) {
       this.rng = createSeededRng(seed);
     }
-    this.map = generateRegionalMap(mapId);
     this.startTitleDemo(mapId);
   }
 
@@ -283,11 +302,18 @@ export class GameEngine {
   }
 
   public getPlayer(): Realm | undefined {
-    return this.realms.find((r) => r.isPlayer);
+    return this.realmById.get(1);
   }
 
   public getRealm(id: number): Realm | undefined {
-    return this.realms.find((r) => r.id === id);
+    return this.realmById.get(id);
+  }
+
+  private rebuildRealmIndex(): void {
+    this.realmById.clear();
+    for (const r of this.realms) {
+      this.realmById.set(r.id, r);
+    }
   }
 
   public setAlert(text: string, tone: 'gold' | 'crimson' | 'emerald' | 'azure'): void {
@@ -312,6 +338,8 @@ export class GameEngine {
     if (this.owner.length !== this.totalCells) {
       this.owner = new Uint8Array(this.totalCells);
       this.fortOwnerMask = new Uint8Array(this.totalCells);
+      this.outpostOwnerMask = new Uint8Array(this.totalCells);
+      this.mintOwnerMask = new Uint8Array(this.totalCells);
       this.caravanPathVisited = new Int32Array(this.totalCells);
       this.caravanPathPrev = new Int32Array(this.totalCells);
       this.caravanPathQueue = new Int32Array(this.totalCells);
@@ -319,10 +347,15 @@ export class GameEngine {
     } else {
       this.owner.fill(0);
       this.fortOwnerMask.fill(0);
+      this.outpostOwnerMask.fill(0);
+      this.mintOwnerMask.fill(0);
     }
+    this.fortAuraDirty = false;
     this.territoryDirty = true;
+    this.diplomacyBordersDirty = true;
 
     this.realms = [];
+    this.realmById.clear();
     this.structures = [];
     this.regiments = [];
     this.corridors = [];
@@ -336,6 +369,10 @@ export class GameEngine {
     this.resourceNodeOwners.clear();
 
     this.elapsedSec = 0;
+    this.stageElapsedSec = 0;
+    this.relationDriftAccum = 0;
+    this.legacyCheckAccum = 0;
+    this.unreachableCaravanPairs.clear();
     this.selectedPortId = null;
     this.selectedTownId = null;
     this.selectedGarrisonId = null;
@@ -538,9 +575,9 @@ export class GameEngine {
       }
     }
 
-    // Phase III: Endgame Surge (22:00+ or dominant empire >= 52% land)
-    if (this.elapsedSec >= 1320 || topLandPct >= 52) {
-      const timeProgress = Math.max(0, (this.elapsedSec - 1320) / 600);
+    // Phase III: Endgame Surge (22:00+ in current stage or dominant empire >= 52% land)
+    if (this.stageElapsedSec >= 1320 || topLandPct >= 52) {
+      const timeProgress = Math.max(0, (this.stageElapsedSec - 1320) / 600);
       const landProgress = Math.max(0, (topLandPct - 52) / 23);
       const surge = Math.min(1, Math.max(timeProgress, landProgress));
       const mult = 0.38 + surge * 0.58; // 0.38x -> 0.96x
@@ -556,8 +593,8 @@ export class GameEngine {
     }
 
     // Phase I: Slow Opening Consolidation (0:00–4:00, leader < 16% land)
-    if (this.elapsedSec < 240 && topLandPct < 16) {
-      const t = Math.max(0, Math.min(1, this.elapsedSec / 240));
+    if (this.stageElapsedSec < 240 && topLandPct < 16) {
+      const t = Math.max(0, Math.min(1, this.stageElapsedSec / 240));
       const mult = 0.22 + t * 0.08; // 0.22x -> 0.30x
       return {
         id: 'OPENING',
@@ -571,7 +608,7 @@ export class GameEngine {
     }
 
     // Phase II: Steady Campaign Plateau (4:00–22:00, leader < 52% land)
-    const midT = Math.max(0, Math.min(1, (this.elapsedSec - 240) / 1080));
+    const midT = Math.max(0, Math.min(1, (this.stageElapsedSec - 240) / 1080));
     const mult = 0.3 + midT * 0.07; // holds steadily average: 0.30x -> 0.37x
     return {
       id: 'STEADY',
@@ -643,8 +680,9 @@ export class GameEngine {
   private spawnAiRealms(majorCount: number, minorCount: number, reservePlayerSpace: boolean): void {
     const personalities: AIPersonality[] = ['Expansionist', 'Fortifier', 'Corsair', 'Diplomat'];
     const namePool = REGIONAL_KINGDOM_NAMES[this.mapId];
+    const resScale = this.gridW / 200;
     const totalNeeded = majorCount + minorCount + (reservePlayerSpace ? 2 : 0);
-    const spots = this.pickSpawnSpots(totalNeeded, 18);
+    const spots = this.pickSpawnSpots(totalNeeded, Math.round(18 * resScale));
 
     const usableSpots =
       reservePlayerSpace && spots.length > majorCount + minorCount ? spots.slice(2) : spots;
@@ -716,7 +754,8 @@ export class GameEngine {
         culturalExchangeSec: 0,
       };
       this.realms.push(realm);
-      this.claimInitialPatch(realm, sx, sy, isMinor ? 1.8 : 2.3);
+      this.realmById.set(realm.id, realm);
+      this.claimInitialPatch(realm, sx, sy, (isMinor ? 1.8 : 2.3) * resScale);
       this.addStructure('CAPITAL', realm.id, sx, sy);
       this.initRelationsForRealm(realm);
     }
@@ -776,7 +815,7 @@ export class GameEngine {
       maxDurationSec: isOutpost ? outpostDur : null,
     };
     this.structures.push(structure);
-    if (type === 'FORT') {
+    if (type === 'FORT' || type === 'OUTPOST') {
       this.recomputeFortAura();
     }
     return structure;
@@ -931,7 +970,8 @@ export class GameEngine {
       culturalExchangeSec: 0,
     };
     this.realms.unshift(player);
-    this.claimInitialPatch(player, x, y, 2.6);
+    this.realmById.set(player.id, player);
+    this.claimInitialPatch(player, x, y, 2.6 * (this.gridW / 200));
     this.addStructure('CAPITAL', player.id, x, y);
     this.initRelationsForRealm(player);
     this.phase = 'PLAYING';
@@ -974,7 +1014,10 @@ export class GameEngine {
 
   public computeGrowthRate(
     realm: Realm,
-    isDemo = false
+    isDemo = false,
+    preEra?: { id: GrowthEra; multiplier: number },
+    preSeason?: { growthMult: number },
+    preGranaries?: number
   ): { ratePerSec: number; inSweetSpot: boolean } {
     if (!realm.alive || realm.tileCount <= 0) return { ratePerSec: 0, inSweetSpot: false };
     const ratio = Math.max(0, Math.min(1, realm.troops / Math.max(1, realm.maxTroops)));
@@ -982,19 +1025,25 @@ export class GameEngine {
     const curve = Math.max(0.38, 1.32 - distFromHalf * distFromHalf * 3.4);
     const inSweetSpot = ratio >= 0.35 && ratio <= 0.65;
 
-    const era = this.getGrowthEraInfo(isDemo);
+    const era = preEra ?? this.getGrowthEraInfo(isDemo);
     const baseIncome =
       (7.2 + Math.sqrt(realm.tileCount) * 3.1 + realm.maxTroops * 0.0042) * curve * era.multiplier;
 
     const taxGrowthMult = TAX_POLICIES[realm.taxPolicy]?.growthMult ?? 1.0;
-    const granaries = this.structures.filter(
-      (s) =>
-        s.ownerId === realm.id &&
-        (s.type === 'TOWN' || s.type === 'CAPITAL') &&
-        s.townUpgrade === 'GRANARY'
-    ).length;
+    let granaries = preGranaries ?? 0;
+    if (preGranaries === undefined) {
+      for (const s of this.structures) {
+        if (
+          s.ownerId === realm.id &&
+          (s.type === 'TOWN' || s.type === 'CAPITAL') &&
+          s.townUpgrade === 'GRANARY'
+        ) {
+          granaries++;
+        }
+      }
+    }
     const granaryMult = 1 + Math.min(0.35, granaries * 0.1);
-    const season = this.getCalendarInfo().config;
+    const season = preSeason ?? this.getCalendarInfo().config;
     const stabilityGrowthMult = this.getStabilityYieldMult(realm.stability);
     const policyGrowthMult = this.hasPolicy(realm, 'feudal_levies') ? 1.18 : 1.0;
 
@@ -1016,7 +1065,8 @@ export class GameEngine {
         (realm.isMinor ? 0.68 : 1.0) *
         granaryMult *
         season.growthMult *
-        stabilityGrowthMult;
+        stabilityGrowthMult *
+        policyGrowthMult;
     }
 
     const capTaper = ratio >= 0.995 ? 0 : 1;
@@ -1062,8 +1112,8 @@ export class GameEngine {
     if (!freeGold && realm.gold < spec.goldCost) {
       return { ok: false, reason: `Needs ${spec.goldCost}g` };
     }
-    if (!freeTroops && realm.troops < 130) {
-      return { ok: false, reason: 'Needs at least 130 reserve troops' };
+    if (!freeTroops && realm.troops < 145) {
+      return { ok: false, reason: 'Needs at least 145 reserve troops' };
     }
     return { ok: true };
   }
@@ -1083,15 +1133,14 @@ export class GameEngine {
     const realm = this.getRealm(ownerId);
     if (!realm || !realm.alive) return { x, y, snapped: false, ...direct };
     const existingCount = this.regiments.filter((r) => r.ownerId === ownerId).length;
-    const maxAllowedRegs =
-      ownerId === 1 && this.godMode.instantCooldowns ? 24 : MAX_REGIMENTS_PER_REALM;
+    const maxAllowedRegs = this.getMaxRegimentsForRealm(realm);
     const spec = REGIMENT_SPECS[unitClass];
     const freeGold = ownerId === 1 && this.godMode.infiniteGold;
     const freeTroops = ownerId === 1 && this.godMode.infiniteTroops;
     if (
       existingCount >= maxAllowedRegs ||
       (!freeGold && realm.gold < spec.goldCost) ||
-      (!freeTroops && realm.troops < 130)
+      (!freeTroops && realm.troops < 145)
     ) {
       return { x, y, snapped: false, ...direct };
     }
@@ -1157,7 +1206,18 @@ export class GameEngine {
     if (!freeTroops) realm.troops -= commit;
 
     const ordinal = this.regimentSeq++;
-    const suffix = ordinal === 1 ? 'st' : ordinal === 2 ? 'nd' : ordinal === 3 ? 'rd' : 'th';
+    const mod100 = ordinal % 100;
+    const mod10 = ordinal % 10;
+    const suffix =
+      mod100 >= 11 && mod100 <= 13
+        ? 'th'
+        : mod10 === 1
+          ? 'st'
+          : mod10 === 2
+            ? 'nd'
+            : mod10 === 3
+              ? 'rd'
+              : 'th';
     const shortName =
       unitClass === 'VANGUARD' ? 'Vanguard' : unitClass === 'CAVALRY' ? 'Cavalry' : 'Siege Corps';
 
@@ -1425,10 +1485,16 @@ export class GameEngine {
   public reinforceSelectedRegiments(allocationPct: number): boolean {
     const ids = [...this.selectedRegimentIds];
     if (ids.length === 0) return false;
-    const share = Math.max(0.08, allocationPct / Math.max(1, ids.length));
+    const player = this.getPlayer();
+    const totalBudget =
+      player && !(this.godMode.infiniteTroops)
+        ? Math.floor(player.troops * Math.max(0.08, Math.min(0.85, allocationPct)))
+        : undefined;
+    const perUnitBudget =
+      totalBudget !== undefined ? Math.floor(totalBudget / ids.length) : undefined;
     let reinforced = 0;
     for (const id of ids) {
-      if (this.reinforceRegiment(id, share)) reinforced++;
+      if (this.reinforceRegiment(id, allocationPct, perUnitBudget)) reinforced++;
     }
     if (reinforced > 1) {
       this.setAlert(`Reinforced ${reinforced} Field Regiments from reserve.`, 'azure');
@@ -1452,10 +1518,16 @@ export class GameEngine {
   public reinforceSelectedGarrisons(allocationPct: number): boolean {
     const ids = [...this.selectedGarrisonIds];
     if (ids.length === 0) return false;
-    const share = Math.max(0.08, allocationPct / Math.max(1, ids.length));
+    const player = this.getPlayer();
+    const totalBudget =
+      player && !(this.godMode.infiniteTroops)
+        ? Math.floor(player.troops * Math.max(0.08, Math.min(0.85, allocationPct)))
+        : undefined;
+    const perUnitBudget =
+      totalBudget !== undefined ? Math.floor(totalBudget / ids.length) : undefined;
     let count = 0;
     for (const id of ids) {
-      if (this.reinforceGarrison(id, share)) count++;
+      if (this.reinforceGarrison(id, allocationPct, perUnitBudget)) count++;
     }
     if (count > 1) {
       this.setAlert(`Reinforced ${count} Forward Garrisons.`, 'emerald');
@@ -1607,7 +1679,11 @@ export class GameEngine {
     return true;
   }
 
-  public reinforceRegiment(regimentId: number, allocationPct: number): boolean {
+  public reinforceRegiment(
+    regimentId: number,
+    allocationPct: number,
+    explicitCapTroops?: number
+  ): boolean {
     const reg = this.regiments.find((r) => r.id === regimentId);
     if (!reg) return false;
     const owner = this.getRealm(reg.ownerId);
@@ -1623,16 +1699,24 @@ export class GameEngine {
       if (owner.isPlayer) this.setAlert(`${reg.name} is already at full strength.`, 'gold');
       return false;
     }
-    const transfer = Math.min(room, Math.floor(owner.troops * Math.max(0.12, allocationPct)));
+    const freeTroops = owner.isPlayer && this.godMode.infiniteTroops;
+    const transfer = freeTroops
+      ? room
+      : Math.min(
+          room,
+          explicitCapTroops !== undefined
+            ? explicitCapTroops
+            : Math.floor(owner.troops * Math.max(0.12, allocationPct))
+        );
     if (transfer < 30) {
       if (owner.isPlayer) this.setAlert('Not enough reserve troops to reinforce.', 'crimson');
       return false;
     }
-    owner.troops -= transfer;
+    if (!freeTroops) owner.troops -= transfer;
     reg.troops += transfer;
     reg.morale = Math.min(100, reg.morale + 14);
     if (owner.isPlayer) {
-      this.addCallout(reg.x, reg.y - 2, `+${transfer} REINFORCED`, '#60A5FA');
+      this.addCallout(reg.x, reg.y - 2, `+${Math.round(transfer)} REINFORCED`, '#60A5FA');
       this.spawnParticles(reg.x, reg.y, '#60A5FA', 10);
       audioEngine.playUiClick();
     }
@@ -1670,12 +1754,32 @@ export class GameEngine {
     );
   }
 
-  private evaluateRegimentSupply(reg: Regiment): void {
-    const hubs = this.structures.filter(
-      (s) =>
-        s.ownerId === reg.ownerId &&
-        (s.type === 'CAPITAL' || s.type === 'TOWN' || s.type === 'OUTPOST')
-    );
+  private findNearestRetreatTarget(owner: Realm, fromX: number, fromY: number): { x: number; y: number } {
+    if (owner.capitalIdx >= 0 && this.owner[owner.capitalIdx] === owner.id) {
+      return { x: owner.capitalIdx % this.gridW, y: (owner.capitalIdx / this.gridW) | 0 };
+    }
+    let bestTown: Structure | null = null;
+    let bestD = Infinity;
+    for (const s of this.structures) {
+      if (s.ownerId !== owner.id || (s.type !== 'TOWN' && s.type !== 'CAPITAL')) continue;
+      const d = (s.x - fromX) * (s.x - fromX) + (s.y - fromY) * (s.y - fromY);
+      if (d < bestD) {
+        bestD = d;
+        bestTown = s;
+      }
+    }
+    if (bestTown) return { x: bestTown.x, y: bestTown.y };
+    return { x: Math.round(owner.centroidX), y: Math.round(owner.centroidY) };
+  }
+
+  private evaluateRegimentSupply(reg: Regiment, hubsByRealm?: Map<number, Structure[]>): void {
+    const hubs =
+      hubsByRealm?.get(reg.ownerId) ??
+      this.structures.filter(
+        (s) =>
+          s.ownerId === reg.ownerId &&
+          (s.type === 'CAPITAL' || s.type === 'TOWN' || s.type === 'OUTPOST')
+      );
     if (hubs.length === 0) {
       reg.supply = 'CUT_OFF';
       reg.supplySourceX = null;
@@ -1683,15 +1787,28 @@ export class GameEngine {
       return;
     }
 
+    const ownerRealm = this.getRealm(reg.ownerId);
+    const techSupplyMult = ownerRealm && this.hasTech(ownerRealm, 'logistics_corps') ? 1.28 : 1.0;
+    const resScale = this.gridW / 200;
+
+    // Pick hub maximizing supply reach margin so a farther Outpost never downgrades a closer Granary/Capital
     let bestHub: Structure | null = null;
-    let bestDist = Infinity;
+    let bestDirectRange = SUPPLY_RANGE_DIRECT * resScale * techSupplyMult;
+    let bestStretchedRange = SUPPLY_RANGE_STRETCHED * resScale * techSupplyMult;
+    let bestRawDist = Infinity;
+    let bestMarginScore = Infinity;
     for (const h of hubs) {
       const d = Math.hypot(h.x - reg.x, h.y - reg.y);
-      // Forward Outposts count as priority local supply depots
-      const effD = h.type === 'OUTPOST' ? d * 0.72 : d;
-      if (effD < bestDist) {
-        bestDist = effD;
+      const granBonus = h.townUpgrade === 'GRANARY' ? 8 * resScale : 0;
+      const hubDirect = (SUPPLY_RANGE_DIRECT * resScale + granBonus) * techSupplyMult;
+      const hubStretched = (SUPPLY_RANGE_STRETCHED * resScale + granBonus) * techSupplyMult;
+      const marginScore = d - hubDirect - (h.type === 'OUTPOST' ? 2 * resScale : 0);
+      if (marginScore < bestMarginScore) {
+        bestMarginScore = marginScore;
         bestHub = h;
+        bestRawDist = d;
+        bestDirectRange = hubDirect;
+        bestStretchedRange = hubStretched;
       }
     }
     if (!bestHub) {
@@ -1701,7 +1818,7 @@ export class GameEngine {
       return;
     }
 
-    const rawDist = Math.hypot(bestHub.x - reg.x, bestHub.y - reg.y);
+    const rawDist = bestRawDist;
     reg.supplySourceX = bestHub.x;
     reg.supplySourceY = bestHub.y;
 
@@ -1734,10 +1851,9 @@ export class GameEngine {
       }
     }
 
-    // Check contiguous friendly land path from nearest friendly cell if far from hub
-    let hasLandBridge = nearFriendlyLand;
-    if (nearFriendlyLand && rawDist > 16) {
-      // Sample midpoint along supply line for quick encirclement detection
+    // Encirclement check: sampled line between regiment and hub cut off by non-allied realms
+    let hasLandBridge = true;
+    if (rawDist > 16 * resScale) {
       let hostileSamples = 0;
       const steps = 6;
       for (let s = 1; s < steps; s++) {
@@ -1754,16 +1870,10 @@ export class GameEngine {
       if (hostileSamples >= 3) hasLandBridge = false;
     }
 
-    const ownerRealm = this.getRealm(reg.ownerId);
-    const techSupplyMult = ownerRealm && this.hasTech(ownerRealm, 'logistics_corps') ? 1.28 : 1.0;
-    const granaryRangeBonus = bestHub.townUpgrade === 'GRANARY' ? 8 : 0;
-    const directRange = (SUPPLY_RANGE_DIRECT + granaryRangeBonus) * techSupplyMult;
-    const stretchedRange = (SUPPLY_RANGE_STRETCHED + granaryRangeBonus) * techSupplyMult;
-
-    if (!hasLandBridge || rawDist > stretchedRange + 8) {
+    if (!hasLandBridge || rawDist > bestStretchedRange + 8 * resScale) {
       reg.supply = 'CUT_OFF';
-    } else if (raidedSupply || rawDist > directRange || !nearFriendlyLand) {
-      reg.supply = raidedSupply && rawDist > directRange ? 'CUT_OFF' : 'STRETCHED';
+    } else if (raidedSupply || rawDist > bestDirectRange || !nearFriendlyLand) {
+      reg.supply = raidedSupply && rawDist > bestDirectRange ? 'CUT_OFF' : 'STRETCHED';
     } else {
       reg.supply = 'SUPPLIED';
     }
@@ -1775,6 +1885,24 @@ export class GameEngine {
     this.supplyCheckAccum += dt;
     const doSupplyRefresh = this.supplyCheckAccum >= 0.85;
     if (doSupplyRefresh) this.supplyCheckAccum = 0;
+
+    let hubsByRealm: Map<number, Structure[]> | undefined;
+    if (doSupplyRefresh) {
+      hubsByRealm = new Map<number, Structure[]>();
+      for (const s of this.structures) {
+        if (s.type === 'CAPITAL' || s.type === 'TOWN' || s.type === 'OUTPOST') {
+          let arr = hubsByRealm.get(s.ownerId);
+          if (!arr) {
+            arr = [];
+            hubsByRealm.set(s.ownerId, arr);
+          }
+          arr.push(s);
+        }
+      }
+    }
+
+    const resScale = this.gridW / 200;
+    const season = this.getCalendarInfo().config;
 
     // 1. Supply, Morale, Entrenchment, Movement & Caravan Raiding
     for (let i = this.regiments.length - 1; i >= 0; i--) {
@@ -1788,7 +1916,7 @@ export class GameEngine {
       }
 
       if (doSupplyRefresh) {
-        this.evaluateRegimentSupply(reg);
+        this.evaluateRegimentSupply(reg, hubsByRealm);
       }
 
       reg.inCombat = false;
@@ -1796,7 +1924,6 @@ export class GameEngine {
 
       const isGodInvincible = reg.ownerId === 1 && this.godMode.invincibleRegiments;
       const taxCfg = TAX_POLICIES[owner.taxPolicy] ?? TAX_POLICIES.BALANCED;
-      const season = this.getCalendarInfo().config;
       const drillMoraleBonus = this.hasPolicy(owner, 'professional_drill') ? 1.18 : 1.0;
       const stabilityMoraleShift = owner.stability >= 80 ? 5 : owner.stability < 30 ? -15 : 0;
       const effMoraleCap = Math.max(55, Math.min(100, taxCfg.moraleCap + stabilityMoraleShift));
@@ -1829,7 +1956,6 @@ export class GameEngine {
         const stretchCap = Math.min(80, effMoraleCap);
         if (reg.morale > stretchCap) reg.morale = Math.max(stretchCap, reg.morale - 1.5 * dt);
         else reg.morale = Math.min(stretchCap, reg.morale + 1.4 * taxCfg.moraleRecoveryMult * dt);
-        // Deep Winter attrition on overextended armies!
         if (season.winterAttrition > 0) {
           const winterResist =
             (this.hasTech(owner, 'logistics_corps') ? 0.4 : 1.0) *
@@ -1838,7 +1964,6 @@ export class GameEngine {
           reg.morale = Math.max(18, reg.morale - 1.1 * winterResist * dt);
         }
       } else {
-        // CUT OFF: morale drains + harsher winter attrition
         const winterMult =
           season.winterAttrition > 0
             ? 1 +
@@ -1850,14 +1975,13 @@ export class GameEngine {
         reg.troops = Math.max(0, reg.troops - Math.max(1.2, reg.troops * 0.012) * winterMult * dt);
       }
 
-      // Rout recovery & retreat toward capital
+      // Rout recovery & retreat toward nearest owned Capital/Town
       if (reg.routedTimer > 0) {
         reg.routedTimer = Math.max(0, reg.routedTimer - dt);
-        const capX = owner.capitalIdx % this.gridW;
-        const capY = (owner.capitalIdx / this.gridW) | 0;
-        reg.targetX = capX;
-        reg.targetY = capY;
-        if (reg.morale >= 38 && reg.routedTimer <= 0) {
+        const retreat = this.findNearestRetreatTarget(owner, reg.x, reg.y);
+        reg.targetX = retreat.x;
+        reg.targetY = retreat.y;
+        if (reg.routedTimer <= 0) {
           reg.targetX = null;
           reg.targetY = null;
         }
@@ -1894,8 +2018,7 @@ export class GameEngine {
           const routSpeed = reg.routedTimer > 0 ? 1.3 : 1.0;
           const techSpeed =
             reg.unitClass === 'CAVALRY' && this.hasTech(owner, 'iron_stirrups') ? 1.2 : 1.0;
-          const resScale = this.gridW / 200;
-          const stepDist = Math.min(
+          const totalStepDist = Math.min(
             dist,
             (spec.speed / moveCost) *
               resScale *
@@ -1906,33 +2029,39 @@ export class GameEngine {
               techSpeed *
               dt
           );
+          const dirX = dx / dist;
+          const dirY = dy / dist;
+          const subSteps = Math.max(1, Math.ceil(totalStepDist / 0.5));
+          const subDist = totalStepDist / subSteps;
 
-          const nextX = reg.x + (dx / dist) * stepDist;
-          const nextY = reg.y + (dy / dist) * stepDist;
-          const nIdx =
-            Math.max(0, Math.min(this.gridH - 1, Math.round(nextY))) * this.gridW +
-            Math.max(0, Math.min(this.gridW - 1, Math.round(nextX)));
+          for (let ss = 0; ss < subSteps; ss++) {
+            const nextX = reg.x + dirX * subDist;
+            const nextY = reg.y + dirY * subDist;
+            const nIdx =
+              Math.max(0, Math.min(this.gridH - 1, Math.round(nextY))) * this.gridW +
+              Math.max(0, Math.min(this.gridW - 1, Math.round(nextX)));
 
-          if (this.map.terrain[nIdx] !== TerrainType.Ocean) {
-            reg.x = nextX;
-            reg.y = nextY;
-          } else {
-            // Try sliding laterally around coast
-            const altX = reg.x + (dx / dist) * stepDist;
-            const altIdxX =
-              Math.max(0, Math.min(this.gridH - 1, Math.round(reg.y))) * this.gridW +
-              Math.max(0, Math.min(this.gridW - 1, Math.round(altX)));
-            const altY = reg.y + (dy / dist) * stepDist;
-            const altIdxY =
-              Math.max(0, Math.min(this.gridH - 1, Math.round(altY))) * this.gridW +
-              Math.max(0, Math.min(this.gridW - 1, Math.round(reg.x)));
-            if (this.map.terrain[altIdxX] !== TerrainType.Ocean) {
-              reg.x = altX;
-            } else if (this.map.terrain[altIdxY] !== TerrainType.Ocean) {
-              reg.y = altY;
+            if (this.map.terrain[nIdx] !== TerrainType.Ocean) {
+              reg.x = nextX;
+              reg.y = nextY;
             } else {
-              reg.targetX = null;
-              reg.targetY = null;
+              const altX = reg.x + dirX * subDist;
+              const altIdxX =
+                Math.max(0, Math.min(this.gridH - 1, Math.round(reg.y))) * this.gridW +
+                Math.max(0, Math.min(this.gridW - 1, Math.round(altX)));
+              const altY = reg.y + dirY * subDist;
+              const altIdxY =
+                Math.max(0, Math.min(this.gridH - 1, Math.round(altY))) * this.gridW +
+                Math.max(0, Math.min(this.gridW - 1, Math.round(reg.x)));
+              if (this.map.terrain[altIdxX] !== TerrainType.Ocean) {
+                reg.x = altX;
+              } else if (this.map.terrain[altIdxY] !== TerrainType.Ocean) {
+                reg.y = altY;
+              } else {
+                reg.targetX = null;
+                reg.targetY = null;
+                break;
+              }
             }
           }
         }
@@ -1962,6 +2091,7 @@ export class GameEngine {
 
     // 2. Pitched Regiment-vs-Regiment Clashes
     const attackersPerTarget = new Map<number, number>();
+    const clashRangeSq = 5.4 * 5.4;
     for (let a = 0; a < this.regiments.length; a++) {
       const ra = this.regiments[a];
       if (ra.routedTimer > 0) continue;
@@ -1969,12 +2099,60 @@ export class GameEngine {
         if (a === b) continue;
         const rb = this.regiments[b];
         if (ra.ownerId === rb.ownerId) continue;
-        if (!this.areAtWar(ra.ownerId, rb.ownerId)) continue;
-        if (Math.hypot(ra.x - rb.x, ra.y - rb.y) <= 5.4) {
+        const ddx = ra.x - rb.x;
+        const ddy = ra.y - rb.y;
+        if (ddx * ddx + ddy * ddy <= clashRangeSq && this.areAtWar(ra.ownerId, rb.ownerId)) {
           attackersPerTarget.set(rb.id, (attackersPerTarget.get(rb.id) ?? 0) + 1);
         }
       }
     }
+
+    const computeRegimentAttackPower = (self: Regiment, opp: Regiment): number => {
+      const sp = REGIMENT_SPECS[self.unitClass];
+      const selfOwner = this.getRealm(self.ownerId);
+      const idx =
+        Math.max(0, Math.min(this.gridH - 1, Math.round(self.y))) * this.gridW +
+        Math.max(0, Math.min(this.gridW - 1, Math.round(self.x)));
+      const terr = this.map.terrain[idx] as TerrainType;
+      const moraleMult = 0.55 + (self.morale / 100) * 0.6;
+      const supplyMult =
+        self.supply === 'CUT_OFF' ? 0.65 : self.supply === 'STRETCHED' ? 0.9 : 1.0;
+      const terrainBonus =
+        terr === TerrainType.Plains
+          ? 1 + sp.plainsBonus
+          : 1 + TERRAIN_INFO[terr].defenseBonus * (self.stance === 'ENTRENCH' ? 1.15 : 0.65);
+      const flankedBonus = (attackersPerTarget.get(opp.id) ?? 1) >= 2 ? 1.25 : 1.0;
+      const outpostBonus = this.hasFriendlyOutpostNear(self.ownerId, self.x, self.y) ? 1.18 : 1.0;
+      const techAtk = selfOwner
+        ? (this.hasTech(selfOwner, 'standing_armies') ? 1.12 : 1.0) *
+          (this.hasPolicy(selfOwner, 'professional_drill') ? 1.16 : 1.0) *
+          (self.unitClass === 'CAVALRY' &&
+          terr === TerrainType.Plains &&
+          this.hasTech(selfOwner, 'iron_stirrups')
+            ? 1.15
+            : 1.0)
+        : 1.0;
+      const classMatchup =
+        self.unitClass === 'CAVALRY' && opp.unitClass === 'SIEGE'
+          ? 1.4
+          : self.unitClass === 'VANGUARD' && opp.unitClass === 'CAVALRY'
+            ? 1.18
+            : 1.0;
+      const routedPenalty = self.routedTimer > 0 ? 0.4 : 1.0;
+
+      return (
+        (18 + Math.sqrt(self.troops) * 2.15) *
+        sp.attackMult *
+        techAtk *
+        moraleMult *
+        supplyMult *
+        terrainBonus *
+        flankedBonus *
+        outpostBonus *
+        classMatchup *
+        routedPenalty
+      );
+    };
 
     for (let a = 0; a < this.regiments.length; a++) {
       const ra = this.regiments[a];
@@ -1982,62 +2160,40 @@ export class GameEngine {
       for (let b = a + 1; b < this.regiments.length; b++) {
         const rb = this.regiments[b];
         if (rb.troops <= 12 || ra.ownerId === rb.ownerId) continue;
+        const ddx = ra.x - rb.x;
+        const ddy = ra.y - rb.y;
+        if (ddx * ddx + ddy * ddy > clashRangeSq) continue;
         if (!this.areAtWar(ra.ownerId, rb.ownerId)) continue;
-        const dist = Math.hypot(ra.x - rb.x, ra.y - rb.y);
-        if (dist > 5.4) continue;
 
         ra.inCombat = true;
         rb.inCombat = true;
 
-        const computeCombatPower = (self: Regiment, opp: Regiment): number => {
-          const sp = REGIMENT_SPECS[self.unitClass];
-          const idx =
-            Math.max(0, Math.min(this.gridH - 1, Math.round(self.y))) * this.gridW +
-            Math.max(0, Math.min(this.gridW - 1, Math.round(self.x)));
-          const terr = this.map.terrain[idx] as TerrainType;
-          const moraleMult = 0.55 + (self.morale / 100) * 0.6;
-          const supplyMult =
-            self.supply === 'CUT_OFF' ? 0.65 : self.supply === 'STRETCHED' ? 0.9 : 1.0;
-          const entrenchMult = 1 + self.entrenchProgress * 0.45;
-          const terrainBonus =
-            terr === TerrainType.Plains
-              ? 1 + sp.plainsBonus
-              : 1 + TERRAIN_INFO[terr].defenseBonus * (self.stance === 'ENTRENCH' ? 1.15 : 0.65);
-          const flankedBonus = (attackersPerTarget.get(opp.id) ?? 1) >= 2 ? 1.25 : 1.0;
-          const outpostBonus = this.hasFriendlyOutpostNear(self.ownerId, self.x, self.y) ? 1.18 : 1.0;
-          const classMatchup =
-            self.unitClass === 'CAVALRY' && opp.unitClass === 'SIEGE'
-              ? 1.4
-              : self.unitClass === 'VANGUARD' && opp.unitClass === 'CAVALRY'
-                ? 1.18
-                : 1.0;
-          const routedPenalty = self.routedTimer > 0 ? 0.4 : 1.0;
+        const dmgToB = computeRegimentAttackPower(ra, rb) * dt * 0.95;
+        const dmgToA = computeRegimentAttackPower(rb, ra) * dt * 0.95;
 
-          return (
-            (18 + Math.sqrt(self.troops) * 2.15) *
-            sp.attackMult *
-            entrenchMult *
-            moraleMult *
-            supplyMult *
-            terrainBonus *
-            flankedBonus *
-            outpostBonus *
-            classMatchup *
-            routedPenalty
-          );
-        };
+        const ownerA = this.getRealm(ra.ownerId);
+        const ownerB = this.getRealm(rb.ownerId);
+        const winterQuartersA =
+          ra.entrenchProgress > 0 && ownerA && this.hasPolicy(ownerA, 'winter_quarters') ? 1.18 : 1.0;
+        const winterQuartersB =
+          rb.entrenchProgress > 0 && ownerB && this.hasPolicy(ownerB, 'winter_quarters') ? 1.18 : 1.0;
+        const defA =
+          REGIMENT_SPECS[ra.unitClass].defenseMult * (1 + ra.entrenchProgress * 0.45) * winterQuartersA;
+        const defB =
+          REGIMENT_SPECS[rb.unitClass].defenseMult * (1 + rb.entrenchProgress * 0.45) * winterQuartersB;
 
-        const dmgToB = computeCombatPower(ra, rb) * dt * 0.95;
-        const dmgToA = computeCombatPower(rb, ra) * dt * 0.95;
-
-        const defA = REGIMENT_SPECS[ra.unitClass].defenseMult * (1 + ra.entrenchProgress * 0.45);
-        const defB = REGIMENT_SPECS[rb.unitClass].defenseMult * (1 + rb.entrenchProgress * 0.45);
-
+        const prevTroopsA = ra.troops;
+        const prevTroopsB = rb.troops;
         if (!(ra.ownerId === 1 && this.godMode.invincibleRegiments)) {
           ra.troops = Math.max(0, ra.troops - dmgToA / defA);
         }
         if (!(rb.ownerId === 1 && this.godMode.invincibleRegiments)) {
           rb.troops = Math.max(0, rb.troops - dmgToB / defB);
+        }
+        const lostA = prevTroopsA - ra.troops;
+        const lostB = prevTroopsB - rb.troops;
+        if (lostA > 0 || lostB > 0) {
+          this.recordWarCasualties(ra.ownerId, rb.ownerId, lostA, lostB, 0);
         }
 
         const flankShockA = (attackersPerTarget.get(ra.id) ?? 1) >= 2 ? 1.45 : 1.0;
@@ -2053,37 +2209,42 @@ export class GameEngine {
           this.spawnParticles((ra.x + rb.x) * 0.5, (ra.y + rb.y) * 0.5, '#F59E0B', 3);
         }
 
-        // Check for Morale Rout!
-        for (const unit of [ra, rb]) {
+        // Check for Morale Rout
+        for (let ui = 0; ui < 2; ui++) {
+          const unit = ui === 0 ? ra : rb;
           if (unit.morale < 18 && unit.routedTimer <= 0 && unit.troops > 20) {
             unit.routedTimer = 10;
             unit.entrenchProgress = 0;
             if (!isDemo) {
               this.addCallout(unit.x, unit.y - 2.2, 'ROUTED!', '#EF4444');
               if (unit.ownerId === 1) {
-                this.setAlert(`${unit.name} broke morale and is routing back toward your Capital!`, 'crimson');
+                this.setAlert(`${unit.name} broke morale and is routing back toward friendly territory!`, 'crimson');
               }
             }
           }
         }
+        if (ra.troops <= 12) break;
       }
     }
 
     // 3. Tactical Territory Capture & Fort/Garrison Siege Breaching by Regiments
     let anyCapture = false;
+    const regCapturePeriod = 0.38 / resScale;
+    const touchedDefenders = new Set<number>();
     for (const reg of this.regiments) {
       if (reg.troops <= 25 || reg.routedTimer > 0 || reg.stance === 'ENTRENCH') continue;
       const attacker = this.getRealm(reg.ownerId);
       if (!attacker || !attacker.alive) continue;
 
       reg.captureAccum += dt;
-      if (reg.captureAccum < 0.38) continue;
+      if (reg.captureAccum < regCapturePeriod) continue;
       reg.captureAccum = 0;
 
       const spec = REGIMENT_SPECS[reg.unitClass];
       const cx = Math.max(0, Math.min(this.gridW - 1, Math.round(reg.x)));
       const cy = Math.max(0, Math.min(this.gridH - 1, Math.round(reg.y)));
       const radius = 1;
+      let regCaptured = false;
 
       for (let dy = -radius; dy <= radius; dy++) {
         for (let dx = -radius; dx <= radius; dx++) {
@@ -2114,7 +2275,10 @@ export class GameEngine {
           const defender = o > 0 ? this.getRealm(o) : undefined;
           const defendingGarrison =
             defender && defender.alive ? this.findDefendingGarrisonForCell(defender.id, nx, ny) : null;
-          const garBonus = defendingGarrison ? 1 + GARRISON_DEFENSE_BONUS * (1 - effPierce) : 1.0;
+          const garTechScale = defender ? this.getGarrisonTechScale(defender) : 1.0;
+          const garBonus = defendingGarrison
+            ? 1 + GARRISON_DEFENSE_BONUS * garTechScale * (1 - effPierce)
+            : 1.0;
           const regTechAtk =
             (this.hasTech(attacker, 'standing_armies') ? 1.12 : 1.0) *
             (this.hasPolicy(attacker, 'professional_drill') ? 1.16 : 1.0) *
@@ -2147,14 +2311,16 @@ export class GameEngine {
               defender.troops = Math.max(0, defender.troops - tileCost * 0.6);
             }
             defender.tileCount = Math.max(0, defender.tileCount - 1);
+            touchedDefenders.add(defender.id);
           }
 
           this.owner[cellIdx] = attacker.id;
           attacker.tileCount++;
           anyCapture = true;
+          regCaptured = true;
           this.recentConqueredTiles.set(attacker.id, (this.recentConqueredTiles.get(attacker.id) ?? 0) + 1);
           if (defender) {
-            this.recordWarCasualties(attacker.id, defender.id, tileCost * 0.78, tileCost * 0.6, 1);
+            this.recordWarCasualties(attacker.id, defender.id, regInvincible ? 0 : tileCost * 0.78, tileCost * 0.6, 1);
           }
           this.handleTileStructureCapture(cellIdx, attacker, isDemo);
 
@@ -2164,11 +2330,19 @@ export class GameEngine {
         }
       }
 
-      this.recomputeRealmCap(attacker);
+      if (regCaptured) {
+        this.recomputeRealmCap(attacker);
+      }
+    }
+
+    for (const defId of touchedDefenders) {
+      const def = this.getRealm(defId);
+      if (def && def.alive) this.recomputeRealmCap(def);
     }
 
     if (anyCapture) {
       this.territoryDirty = true;
+      this.fortAuraDirty = true;
     }
   }
 
@@ -2344,7 +2518,18 @@ export class GameEngine {
     return best;
   }
 
-  public reinforceGarrison(garrisonId: number, allocationPct: number): boolean {
+  private getGarrisonTechScale(defender: Realm): number {
+    return (
+      (this.hasTech(defender, 'masonry_bastions') ? 1.22 : 1.0) *
+      (this.hasPolicy(defender, 'march_wardens') ? 1.2 : 1.0)
+    );
+  }
+
+  public reinforceGarrison(
+    garrisonId: number,
+    allocationPct: number,
+    explicitCapTroops?: number
+  ): boolean {
     const g = this.structures.find((s) => s.id === garrisonId && s.type === 'GARRISON');
     if (!g) return false;
     const owner = this.getRealm(g.ownerId);
@@ -2356,16 +2541,24 @@ export class GameEngine {
       return false;
     }
 
-    const transfer = Math.min(room, Math.floor(owner.troops * Math.max(0.1, allocationPct)));
+    const freeTroops = owner.isPlayer && this.godMode.infiniteTroops;
+    const transfer = freeTroops
+      ? room
+      : Math.min(
+          room,
+          explicitCapTroops !== undefined
+            ? explicitCapTroops
+            : Math.floor(owner.troops * Math.max(0.1, allocationPct))
+        );
     if (transfer < 25) {
       if (owner.isPlayer) this.setAlert('Not enough troops in reserve to reinforce.', 'crimson');
       return false;
     }
 
-    owner.troops -= transfer;
+    if (!freeTroops) owner.troops -= transfer;
     g.stationedTroops += transfer;
     if (owner.isPlayer) {
-      this.addCallout(g.x, g.y - 2, `+${transfer} GARRISON`, '#60A5FA');
+      this.addCallout(g.x, g.y - 2, `+${Math.round(transfer)} GARRISON`, '#60A5FA');
       this.spawnParticles(g.x, g.y, '#60A5FA', 10);
       audioEngine.playUiClick();
     }
@@ -2387,10 +2580,7 @@ export class GameEngine {
     }
     this.structures.splice(idx, 1);
     this.selectedGarrisonIds = this.selectedGarrisonIds.filter((id) => id !== garrisonId);
-    this.selectedGarrisonId =
-      this.selectedGarrisonIds.length > 0
-        ? this.selectedGarrisonIds[this.selectedGarrisonIds.length - 1]
-        : null;
+    this.selectedGarrisonId = this.selectedGarrisonIds[0] ?? null;
     return true;
   }
 
@@ -2400,27 +2590,39 @@ export class GameEngine {
     const owner = this.getRealm(g.ownerId);
     if (!owner || !owner.alive) return false;
 
-    let tx: number = targetX ?? -1;
-    let ty: number = targetY ?? -1;
+    let tx: number = targetX !== undefined ? Math.round(targetX) : -1;
+    let ty: number = targetY !== undefined ? Math.round(targetY) : -1;
+    if (tx >= 0 && (tx >= this.gridW || ty < 0 || ty >= this.gridH)) return false;
 
-    // If no explicit click target, automatically target the closest enemy or neutral border cell around the garrison
+    // Pick closest cell along an actual attackable frontier if no explicit cell was provided
     if (tx < 0 || ty < 0) {
-      let bestDist = 20;
-      for (let dy = -18; dy <= 18; dy += 2) {
-        for (let dx = -18; dx <= 18; dx += 2) {
-          const nx: number = g.x + dx;
-          const ny: number = g.y + dy;
-          if (nx < 0 || nx >= this.gridW || ny < 0 || ny >= this.gridH) continue;
-          const cellIdx = ny * this.gridW + nx;
-          if (this.map.terrain[cellIdx] === TerrainType.Ocean) continue;
-          const o = this.owner[cellIdx];
-          if (o === owner.id) continue;
-          if (o > 0 && !this.areAtWar(owner.id, o)) continue;
-          const d = Math.hypot(dx, dy);
-          if (d < bestDist) {
-            bestDist = d;
-            tx = nx;
-            ty = ny;
+      let bestDist = Infinity;
+      const spatial = this.getCachedSpatialData();
+      const neutralBorder = spatial.neutralBordersByRealm.get(owner.id) ?? [];
+      for (const idx of neutralBorder) {
+        const bx = idx % this.gridW;
+        const by = (idx / this.gridW) | 0;
+        const d = Math.hypot(bx - g.x, by - g.y);
+        if (d <= 22 && d < bestDist) {
+          bestDist = d;
+          tx = bx;
+          ty = by;
+        }
+      }
+      const neighbors = spatial.neighborsByRealm.get(owner.id);
+      if (neighbors) {
+        for (const foeId of neighbors) {
+          if (!this.areAtWar(owner.id, foeId)) continue;
+          const rivalBorder = spatial.rivalBordersByPair.get(`${owner.id}:${foeId}`) ?? [];
+          for (const idx of rivalBorder) {
+            const bx = idx % this.gridW;
+            const by = (idx / this.gridW) | 0;
+            const d = Math.hypot(bx - g.x, by - g.y);
+            if (d <= 22 && d < bestDist) {
+              bestDist = d;
+              tx = bx;
+              ty = by;
+            }
           }
         }
       }
@@ -2433,11 +2635,21 @@ export class GameEngine {
       return false;
     }
 
-    const targetOwnerId = this.owner[ty * this.gridW + tx];
+    const targetCellIdx = ty * this.gridW + tx;
+    if (this.map.terrain[targetCellIdx] === TerrainType.Ocean) return false;
+
+    const targetOwnerId = this.owner[targetCellIdx];
     if (targetOwnerId === owner.id) return false;
-    if (targetOwnerId > 0 && !this.areAtWar(owner.id, targetOwnerId)) {
-      if (owner.isPlayer) this.setAlert('You must be at War with that realm to launch a Garrison sortie.', 'crimson');
-      return false;
+    if (targetOwnerId > 0) {
+      const check = this.canAttackRealm(owner.id, targetOwnerId);
+      if (check.counterAttack) {
+        this.escalateCounterAttackToWar(owner.id, targetOwnerId, false);
+      } else if (!check.ok) {
+        if (owner.isPlayer) {
+          this.setAlert('You must be at War with that realm to launch a Garrison sortie.', 'crimson');
+        }
+        return false;
+      }
     }
 
     const frontier = this.findBorderCells(owner.id, targetOwnerId);
@@ -2447,19 +2659,31 @@ export class GameEngine {
     g.stationedTroops -= commit;
 
     const corridor = this.findCorridorCovering(owner.id, tx, ty);
-    this.offensives.push({
-      id: this.nextId++,
-      attackerId: owner.id,
-      targetOwnerId,
-      troopsRemaining: commit,
-      initialTroops: commit,
-      focusX: tx,
-      focusY: ty,
-      isFocused: true,
-      age: 0,
-      frontierCells: frontier,
-      corridorId: corridor ? corridor.id : null,
-    });
+    const existing = this.offensives.find(
+      (o) => o.attackerId === owner.id && o.targetOwnerId === targetOwnerId
+    );
+    if (existing) {
+      existing.troopsRemaining += commit;
+      existing.initialTroops += commit;
+      existing.focusX = tx;
+      existing.focusY = ty;
+      existing.isFocused = true;
+      if (corridor) existing.corridorId = corridor.id;
+    } else {
+      this.offensives.push({
+        id: this.nextId++,
+        attackerId: owner.id,
+        targetOwnerId,
+        troopsRemaining: commit,
+        initialTroops: commit,
+        focusX: tx,
+        focusY: ty,
+        isFocused: true,
+        age: 0,
+        frontierCells: frontier,
+        corridorId: corridor ? corridor.id : null,
+      });
+    }
 
     if (owner.isPlayer) {
       this.addCallout(g.x, g.y - 2, `SORTIE ${commit}`, '#E5A93C');
@@ -2665,6 +2889,8 @@ export class GameEngine {
 
   public areAtWar(realmA: number, realmB: number): boolean {
     if (realmA <= 0 || realmB <= 0 || realmA === realmB) return false;
+    if (this.getPactBetween(realmA, realmB) || this.getAllianceBetween(realmA, realmB)) return false;
+    if (this.isSameCoalition(realmA, realmB)) return false;
     const pair = this.diplomaticPairs.get(pairKey(realmA, realmB));
     return pair !== undefined && pair.state === 'WAR';
   }
@@ -2938,16 +3164,7 @@ export class GameEngine {
       };
     }
 
-    const defendingAllyNames = this.alliances
-      .filter(
-        (a) =>
-          a.status === 'ACTIVE' &&
-          (a.realmA === targetOwnerId || a.realmB === targetOwnerId)
-      )
-      .map((a) => (a.realmA === targetOwnerId ? a.realmB : a.realmA))
-      .filter((allyId) => allyId !== player.id && !this.areAllied(allyId, player.id))
-      .map((allyId) => this.getRealm(allyId)?.name)
-      .filter((n): n is string => Boolean(n));
+    const defendingAllyNames = this.getDefendingAllyNames(player.id, targetOwnerId, player.isPlayer);
 
     return {
       status: 'NEEDS_WAR_DECLARATION',
@@ -2960,6 +3177,85 @@ export class GameEngine {
       isTruceBreak: check.reason === 'TRUCE',
       truceRemainingSec: check.reason === 'TRUCE' ? pair.truceRemainingSec : 0,
       defendingAllyNames,
+    };
+  }
+
+  private getDefendingAllyNames(
+    attackerId: number,
+    targetOwnerId: number,
+    attackerIsPlayer: boolean
+  ): string[] {
+    return this.alliances
+      .filter(
+        (a) =>
+          a.status === 'ACTIVE' &&
+          (a.realmA === targetOwnerId || a.realmB === targetOwnerId)
+      )
+      .map((a) => (a.realmA === targetOwnerId ? a.realmB : a.realmA))
+      .filter((allyId) => {
+        if (allyId === attackerId) return false;
+        if (this.isTutorialMode && attackerIsPlayer) return false;
+        const ally = this.getRealm(allyId);
+        if (!ally || !ally.alive) return false;
+        if (this.getPactBetween(allyId, attackerId) || this.getAllianceBetween(allyId, attackerId)) {
+          return false;
+        }
+        if (this.isSameCoalition(allyId, attackerId)) return false;
+        const allyPair = this.getPairState(allyId, attackerId);
+        return allyPair.state !== 'WAR' && allyPair.state !== 'TRUCE';
+      })
+      .map((allyId) => this.getRealm(allyId)?.name)
+      .filter((n): n is string => Boolean(n));
+  }
+
+  public inspectPlayerDeclareWarTarget(targetRealmId: number): PendingWarConfirmation | null {
+    const player = this.getPlayer();
+    const target = this.getRealm(targetRealmId);
+    if (!player || !player.alive || !target || !target.alive || target.isPlayer) return null;
+
+    const check = this.canAttackRealm(player.id, targetRealmId);
+    if (check.ok) {
+      this.setAlert(`Already at war with ${target.name}.`, 'gold');
+      return null;
+    }
+    if (check.reason === 'PACT') {
+      this.setAlert(`Break your Pact with ${target.name} before declaring war.`, 'crimson');
+      return null;
+    }
+    if (check.reason === 'ALLIANCE') {
+      this.setAlert(`Break your Alliance with ${target.name} before declaring war.`, 'crimson');
+      return null;
+    }
+    if (check.reason === 'COALITION') {
+      this.setAlert(`Cannot declare war on coalition partner ${target.name}.`, 'crimson');
+      return null;
+    }
+    if (check.reason === 'WAR_COUNTDOWN') {
+      this.setAlert(
+        `War declared on ${target.name} — hostilities begin in ${Math.ceil(check.remainingSec ?? 0)}s.`,
+        'gold'
+      );
+      return null;
+    }
+
+    const pair = this.getPairState(player.id, targetRealmId);
+    if (check.reason === 'TRUCE' && pair.truceReason === 'PACT_ENDED') {
+      this.setAlert(
+        `Post-pact grace truce active with ${target.name} (${Math.ceil(pair.truceRemainingSec)}s remaining).`,
+        'crimson'
+      );
+      return null;
+    }
+
+    return {
+      targetRealmId,
+      targetName: target.name,
+      countdownSec: this.diffConfig.warDeclareCountdownSec,
+      hasClaim: this.getClaimSec(player.id, targetRealmId) > 0,
+      isTruceBreak: check.reason === 'TRUCE',
+      truceRemainingSec: check.reason === 'TRUCE' ? pair.truceRemainingSec : 0,
+      defendingAllyNames: this.getDefendingAllyNames(player.id, targetRealmId, player.isPlayer),
+      queuedOrder: null,
     };
   }
 
@@ -2984,7 +3280,7 @@ export class GameEngine {
       return false;
     }
     if (this.isTutorialMode && !attacker.isPlayer) return false;
-    if (!isDemo && !attacker.isPlayer && target.isPlayer && this.elapsedSec < this.diffConfig.earlyGraceSec) {
+    if (!isDemo && !attacker.isPlayer && target.isPlayer && this.stageElapsedSec < this.diffConfig.earlyGraceSec) {
       return false;
     }
     if (this.getPactBetween(attackerId, targetId) || this.getAllianceBetween(attackerId, targetId)) {
@@ -3065,6 +3361,13 @@ export class GameEngine {
     pair.peaceOfferFromId = null;
     pair.countdownSec = countdown;
     pair.state = skipCountdown ? 'WAR' : 'DECLARED';
+    this.diplomacyBordersDirty = true;
+
+    if (!isDemo && (attacker.isPlayer || target.isPlayer)) {
+      const other = attacker.isPlayer ? target : attacker;
+      other.tradeCharterSec = 0;
+      other.culturalExchangeSec = 0;
+    }
 
     if (!skipCountdown && queuedOrder) {
       this.queuedOrders = this.queuedOrders.filter(
@@ -3104,28 +3407,58 @@ export class GameEngine {
   }
 
   private onWarActivated(pair: DiplomaticPairState, isDemo: boolean, suppressDefensiveAllies = false): void {
-    pair.state = 'WAR';
-    pair.countdownSec = 0;
     const attackerId = pair.declaredByRealmId ?? pair.realmA;
     const defenderId = attackerId === pair.realmA ? pair.realmB : pair.realmA;
     const attacker = this.getRealm(attackerId);
     const defender = this.getRealm(defenderId);
 
-    if (attacker && defender) {
-      const msg =
-        defender.isPlayer
-          ? `${attacker.name}'s war countdown finished — borders are at WAR!`
-          : `${attacker.name} and ${defender.name} are now at WAR!`;
-      this.recordDiplomacyEvent(
-        'WAR',
-        msg,
-        [attackerId, defenderId],
-        defender.isPlayer || attacker.isPlayer ? 'crimson' : 'gold',
-        isDemo
+    // Cancel stale declaration if either realm died or a blocking treaty was ratified during countdown
+    if (
+      !attacker ||
+      !attacker.alive ||
+      !defender ||
+      !defender.alive ||
+      this.getPactBetween(pair.realmA, pair.realmB) ||
+      this.getAllianceBetween(pair.realmA, pair.realmB) ||
+      this.isSameCoalition(pair.realmA, pair.realmB)
+    ) {
+      pair.state = 'PEACE';
+      pair.countdownSec = 0;
+      pair.declaredByRealmId = null;
+      this.queuedOrders = this.queuedOrders.filter(
+        (q) =>
+          !(
+            (q.attackerId === pair.realmA && q.targetRealmId === pair.realmB) ||
+            (q.attackerId === pair.realmB && q.targetRealmId === pair.realmA)
+          )
       );
+      this.diplomacyBordersDirty = true;
+      return;
     }
 
-    // Execute queued orders awaiting this war activation
+    pair.state = 'WAR';
+    pair.countdownSec = 0;
+    this.diplomacyBordersDirty = true;
+
+    if (attacker.isPlayer || defender.isPlayer) {
+      const aiSide = attacker.isPlayer ? defender : attacker;
+      aiSide.tradeCharterSec = 0;
+      aiSide.culturalExchangeSec = 0;
+    }
+
+    const msg =
+      defender.isPlayer
+        ? `${attacker.name}'s war countdown finished — borders are at WAR!`
+        : `${attacker.name} and ${defender.name} are now at WAR!`;
+    this.recordDiplomacyEvent(
+      'WAR',
+      msg,
+      [attackerId, defenderId],
+      defender.isPlayer || attacker.isPlayer ? 'crimson' : 'gold',
+      isDemo
+    );
+
+    // Execute queued orders awaiting this war activation (re-resolving stale coordinates if ownership shifted)
     for (let i = this.queuedOrders.length - 1; i >= 0; i--) {
       const q = this.queuedOrders[i];
       if (
@@ -3133,12 +3466,32 @@ export class GameEngine {
         (q.attackerId === pair.realmB && q.targetRealmId === pair.realmA)
       ) {
         this.queuedOrders.splice(i, 1);
-        this.launchAttack(q.attackerId, q.targetX, q.targetY, q.allocationPct, q.isFocused);
+        let tx = q.targetX;
+        let ty = q.targetY;
+        const idx = ty * this.gridW + tx;
+        if (idx < 0 || idx >= this.totalCells || this.owner[idx] !== q.targetRealmId) {
+          const border = this.findBorderCells(q.attackerId, q.targetRealmId);
+          if (border.length === 0) continue;
+          let bestIdx = border[0];
+          let bestD = Infinity;
+          for (const bIdx of border) {
+            const bx = bIdx % this.gridW;
+            const by = (bIdx / this.gridW) | 0;
+            const d = (bx - tx) * (bx - tx) + (by - ty) * (by - ty);
+            if (d < bestD) {
+              bestD = d;
+              bestIdx = bIdx;
+            }
+          }
+          tx = bestIdx % this.gridW;
+          ty = (bestIdx / this.gridW) | 0;
+        }
+        this.launchAttack(q.attackerId, tx, ty, q.allocationPct, q.isFocused);
       }
     }
 
     // Defensive alliances auto-join immediately without countdown (single hop, no cascade)
-    if (!suppressDefensiveAllies && attacker && attacker.alive && defender && defender.alive) {
+    if (!suppressDefensiveAllies) {
       const activeAllies = this.alliances
         .filter(
           (a) =>
@@ -3150,7 +3503,11 @@ export class GameEngine {
       for (const allyId of activeAllies) {
         if (allyId === attackerId) continue;
         if (this.isTutorialMode && attacker.isPlayer) continue;
-        if (this.getPactBetween(allyId, attackerId) || this.getAllianceBetween(allyId, attackerId)) {
+        if (
+          this.getPactBetween(allyId, attackerId) ||
+          this.getAllianceBetween(allyId, attackerId) ||
+          this.isSameCoalition(allyId, attackerId)
+        ) {
           continue;
         }
         const ally = this.getRealm(allyId);
@@ -3164,6 +3521,16 @@ export class GameEngine {
         allyPair.warDurationSec = 0;
         allyPair.warExhaustionA = 0;
         allyPair.warExhaustionB = 0;
+        allyPair.peaceOfferFromId = null;
+        allyPair.hadClaimOnDeclare = false;
+        this.queuedOrders = this.queuedOrders.filter(
+          (q) =>
+            !(
+              (q.attackerId === allyId && q.targetRealmId === attackerId) ||
+              (q.attackerId === attackerId && q.targetRealmId === allyId)
+            )
+        );
+        this.diplomacyBordersDirty = true;
 
         if (allyId === 1) {
           this.playerReputation = Math.min(100, this.playerReputation + 8);
@@ -3219,12 +3586,15 @@ export class GameEngine {
     pair.state = 'TRUCE';
     pair.truceRemainingSec = PEACE_TRUCE_SEC;
     pair.truceReason = 'PEACE';
+    pair.declaredByRealmId = null;
+    pair.hadClaimOnDeclare = false;
     pair.countdownSec = 0;
     pair.warDurationSec = 0;
     pair.warExhaustionA = 0;
     pair.warExhaustionB = 0;
     pair.peaceOfferFromId = null;
     pair.peaceOfferCooldownSec = 25;
+    this.diplomacyBordersDirty = true;
 
     if (realmAId === 1 || realmBId === 1) {
       this.milestones.suedForPeace = true;
@@ -3240,6 +3610,8 @@ export class GameEngine {
       }
       if (c.memberRealmIds.length < 2) {
         this.coalitions.splice(ci, 1);
+      } else if (!c.memberRealmIds.includes(c.leaderRealmId)) {
+        c.leaderRealmId = c.memberRealmIds[0];
       }
     }
 
@@ -3265,7 +3637,8 @@ export class GameEngine {
       return false;
     }
     if (this.getAllianceBetween(proposerId, targetId)) return false;
-    if (this.areAtWar(proposerId, targetId)) return false;
+    const pair = this.getPairState(proposerId, targetId);
+    if (pair.state === 'WAR' || pair.state === 'DECLARED') return false;
 
     const propCount = this.alliances.filter(
       (a) => a.realmA === proposerId || a.realmB === proposerId
@@ -3275,17 +3648,30 @@ export class GameEngine {
     ).length;
     if (propCount >= MAX_PLAYER_ALLIANCES || targetCount >= MAX_PLAYER_ALLIANCES) {
       if (proposer.isPlayer) {
-        this.setAlert(`Maximum ${MAX_PLAYER_ALLIANCES} military alliances allowed.`, 'gold');
+        this.setAlert(
+          propCount >= MAX_PLAYER_ALLIANCES
+            ? `Maximum ${MAX_PLAYER_ALLIANCES} military alliances allowed.`
+            : `${target.name} already holds ${MAX_PLAYER_ALLIANCES} military alliances.`,
+          'gold'
+        );
       }
       return false;
     }
 
-    // Remove any existing pact cleanly since an Alliance supersedes it with non-aggression
+    // Remove any existing pact & pact-renew dispatch since an Alliance supersedes it with non-aggression
     this.pacts = this.pacts.filter(
       (p) =>
         !(
           (p.realmA === proposerId && p.realmB === targetId) ||
           (p.realmA === targetId && p.realmB === proposerId)
+        )
+    );
+    this.diplomaticDispatchQueue = this.diplomaticDispatchQueue.filter(
+      (d) =>
+        !(
+          d.kind === 'PACT_RENEW' &&
+          ((d.sourceRealmId === proposerId && d.targetRealmId === targetId) ||
+            (d.sourceRealmId === targetId && d.targetRealmId === proposerId))
         )
     );
 
@@ -3299,8 +3685,15 @@ export class GameEngine {
       formedAtSec: this.elapsedSec,
     });
     this.adjustRelation(targetId, proposerId, 18);
-    this.adjustRelation(proposerId, targetId, 18);
+    if (proposerId === 1 || targetId === 1) {
+      const playerSide = 1;
+      const aiSide = proposerId === 1 ? targetId : proposerId;
+      this.setRelation(playerSide, aiSide, Math.max(this.getRelation(playerSide, aiSide), ALLIANCE_MIN_RELATION));
+    } else {
+      this.adjustRelation(proposerId, targetId, 18);
+    }
     this.territoryDirty = true;
+    this.diplomacyBordersDirty = true;
 
     this.recordDiplomacyEvent(
       'ALLIANCE',
@@ -3318,6 +3711,7 @@ export class GameEngine {
   public breakAllianceById(allianceId: number, breakerId = 1, isDemo = false): boolean {
     const al = this.alliances.find((a) => a.id === allianceId);
     if (!al || al.status !== 'ACTIVE') return false;
+    if (al.realmA !== breakerId && al.realmB !== breakerId) return false;
     al.status = 'BREAKING';
     al.breakCountdown = ALLIANCE_BREAK_WARNING_SEC;
     al.brokenByRealmId = breakerId;
@@ -3325,6 +3719,7 @@ export class GameEngine {
     const breaker = this.getRealm(breakerId);
     const other = this.getRealm(otherId);
     this.territoryDirty = true;
+    this.diplomacyBordersDirty = true;
 
     if (!isDemo) {
       for (const r of this.realms) {
@@ -3352,7 +3747,7 @@ export class GameEngine {
     const player = this.getPlayer();
     const ally = this.getRealm(allyId);
     const enemy = this.getRealm(enemyId);
-    if (!player || !ally || !enemy || !ally.alive || !enemy.alive) return false;
+    if (!player || !ally || !enemy || !ally.alive || !enemy.alive || allyId === enemyId) return false;
     if (!this.hasMilitaryAlliance(playerId, allyId)) {
       this.setAlert(`No active Military Alliance with ${ally.name}.`, 'crimson');
       return false;
@@ -3361,6 +3756,20 @@ export class GameEngine {
       this.setAlert(`You must already be at war with ${enemy.name} to call allies.`, 'crimson');
       return false;
     }
+    const allyPair = this.getPairState(allyId, enemyId);
+    if (allyPair.state === 'WAR' || allyPair.state === 'DECLARED' || allyPair.state === 'TRUCE') {
+      this.setAlert(`${ally.name} is already committed or bound by truce with ${enemy.name}.`, 'gold');
+      return false;
+    }
+    if (
+      this.getPactBetween(allyId, enemyId) ||
+      this.getAllianceBetween(allyId, enemyId) ||
+      this.isSameCoalition(allyId, enemyId)
+    ) {
+      this.setAlert(`${ally.name} holds a treaty protecting ${enemy.name}.`, 'gold');
+      return false;
+    }
+
     const cost = DIPLOMACY_ACTION_COSTS.CALL_ALLY_OFFENSIVE;
     const freeInf = this.godMode.infiniteGold;
     if (!freeInf && player.influence < cost) {
@@ -3378,12 +3787,14 @@ export class GameEngine {
       return false;
     }
 
-    if (!freeInf) player.influence -= cost;
-    // Allies joining an offensive MUST declare with normal countdown
+    // Allies joining an offensive MUST declare with normal countdown; deduct Influence only after success
     const ok = this.declareWar(allyId, enemyId, undefined, false, false, false);
     if (ok) {
+      if (!freeInf) player.influence -= cost;
       this.setAlert(`${ally.name} answered your Call to Arms against ${enemy.name}!`, 'emerald');
       audioEngine.playOrderAttack();
+    } else {
+      this.setAlert(`${ally.name} cannot declare war on ${enemy.name} right now.`, 'gold');
     }
     return ok;
   }
@@ -3406,6 +3817,8 @@ export class GameEngine {
           pair.truceRemainingSec = 0;
           pair.truceReason = null;
           pair.declaredByRealmId = null;
+          pair.hadClaimOnDeclare = false;
+          this.diplomacyBordersDirty = true;
         }
       } else if (pair.state === 'WAR') {
         pair.warDurationSec += dt;
@@ -3413,6 +3826,9 @@ export class GameEngine {
         const realmB = this.getRealm(pair.realmB);
         if (!realmA || !realmA.alive || !realmB || !realmB.alive) {
           pair.state = 'PEACE';
+          pair.declaredByRealmId = null;
+          pair.hadClaimOnDeclare = false;
+          this.diplomacyBordersDirty = true;
           continue;
         }
         const mitA =
@@ -3435,17 +3851,30 @@ export class GameEngine {
       if (!ra || !ra.alive || !rb || !rb.alive) {
         this.alliances.splice(i, 1);
         this.territoryDirty = true;
+        this.diplomacyBordersDirty = true;
         continue;
       }
       if (al.status === 'ACTIVE') {
-        const minRel = Math.min(this.getRelation(al.realmA, al.realmB), this.getRelation(al.realmB, al.realmA));
+        // Check AI's opinion when player is involved so former war/claim modifiers on 1:ai never shatter alliances
+        const minRel =
+          al.realmA === 1
+            ? this.getRelation(al.realmB, 1)
+            : al.realmB === 1
+              ? this.getRelation(al.realmA, 1)
+              : Math.min(this.getRelation(al.realmA, al.realmB), this.getRelation(al.realmB, al.realmA));
         if (minRel < ALLIANCE_BREAK_RELATION) {
           al.status = 'BREAKING';
           al.breakCountdown = ALLIANCE_BREAK_WARNING_SEC;
-          al.brokenByRealmId = this.getRelation(al.realmA, al.realmB) < this.getRelation(al.realmB, al.realmA)
-            ? al.realmA
-            : al.realmB;
+          al.brokenByRealmId =
+            al.realmA === 1
+              ? al.realmB
+              : al.realmB === 1
+                ? al.realmA
+                : this.getRelation(al.realmA, al.realmB) < this.getRelation(al.realmB, al.realmA)
+                  ? al.realmA
+                  : al.realmB;
           this.territoryDirty = true;
+          this.diplomacyBordersDirty = true;
           this.recordDiplomacyEvent(
             'ALLIANCE',
             `Alliance between ${ra.name} and ${rb.name} is fracturing (${ALLIANCE_BREAK_WARNING_SEC}s notice)!`,
@@ -3463,6 +3892,7 @@ export class GameEngine {
           pair.truceReason = 'PACT_ENDED';
           this.alliances.splice(i, 1);
           this.territoryDirty = true;
+          this.diplomacyBordersDirty = true;
           this.recordDiplomacyEvent(
             'ALLIANCE',
             `Alliance between ${ra.name} and ${rb.name} has dissolved (${PACT_END_GRACE_SEC}s grace truce).`,
@@ -3504,6 +3934,8 @@ export class GameEngine {
           'gold',
           isDemo
         );
+      } else if (!c.memberRealmIds.includes(c.leaderRealmId)) {
+        c.leaderRealmId = c.memberRealmIds[0];
       }
     }
 
@@ -3516,10 +3948,18 @@ export class GameEngine {
 
       const existing = this.coalitions.find((c) => c.targetRealmId === target.id);
       if (existing) {
-        for (const cand of snap.realms) {
-          if (cand.isPlayer || !cand.alive || existing.memberRealmIds.includes(cand.id)) continue;
-          if (computeCoalitionFearScore(snap, cand, target) >= 24) {
-            existing.memberRealmIds.push(cand.id);
+        if (existing.memberRealmIds.length < 6) {
+          for (const cand of snap.realms) {
+            if (existing.memberRealmIds.length >= 6) break;
+            if (cand.isPlayer || !cand.alive || existing.memberRealmIds.includes(cand.id)) continue;
+            const fightsExisting = existing.memberRealmIds.some((mId) => {
+              const p = this.getPairState(cand.id, mId);
+              return p.state === 'WAR' || p.state === 'DECLARED';
+            });
+            if (fightsExisting) continue;
+            if (computeCoalitionFearScore(snap, cand, target) >= 24) {
+              existing.memberRealmIds.push(cand.id);
+            }
           }
         }
         continue;
@@ -3542,7 +3982,16 @@ export class GameEngine {
           if (a.isDiplomat !== b.isDiplomat) return a.isDiplomat ? -1 : 1;
           return b.score - a.score;
         });
-        const memberIds = fearful.slice(0, 6).map((f) => f.id);
+        const memberIds: number[] = [];
+        for (const f of fearful) {
+          if (memberIds.length >= 6) break;
+          const fightsMember = memberIds.some((mId) => {
+            const p = this.getPairState(f.id, mId);
+            return p.state === 'WAR' || p.state === 'DECLARED';
+          });
+          if (!fightsMember) memberIds.push(f.id);
+        }
+        if (memberIds.length < 2) continue;
         const leader = this.getRealm(memberIds[0]);
         const newCoal: Coalition = {
           id: this.nextId++,
@@ -3585,35 +4034,77 @@ export class GameEngine {
 
   public recomputeFortAura(): void {
     this.fortOwnerMask.fill(0);
-    const r2 = FORT_RADIUS * FORT_RADIUS;
+    this.outpostOwnerMask.fill(0);
+    this.mintOwnerMask.fill(0);
+    const fortR2 = FORT_RADIUS * FORT_RADIUS;
+    const fortCeil = Math.ceil(FORT_RADIUS);
+    const outpostR2 = OUTPOST_RADIUS * OUTPOST_RADIUS;
+    const outpostCeil = Math.ceil(OUTPOST_RADIUS);
+    const mintR2 = 36; // radius 6
+    const mintCeil = 6;
+
     for (const s of this.structures) {
-      if (s.type !== 'FORT') continue;
-      for (let dy = -FORT_RADIUS; dy <= FORT_RADIUS; dy++) {
-        for (let dx = -FORT_RADIUS; dx <= FORT_RADIUS; dx++) {
-          if (dx * dx + dy * dy > r2) continue;
-          const nx = s.x + dx;
-          const ny = s.y + dy;
-          if (nx < 0 || nx >= this.gridW || ny < 0 || ny >= this.gridH) continue;
-          const idx = ny * this.gridW + nx;
-          if (this.owner[idx] === s.ownerId) {
-            this.fortOwnerMask[idx] = s.ownerId;
+      if (s.type === 'FORT') {
+        for (let dy = -fortCeil; dy <= fortCeil; dy++) {
+          for (let dx = -fortCeil; dx <= fortCeil; dx++) {
+            if (dx * dx + dy * dy > fortR2) continue;
+            const nx = s.x + dx;
+            const ny = s.y + dy;
+            if (nx < 0 || nx >= this.gridW || ny < 0 || ny >= this.gridH) continue;
+            const idx = ny * this.gridW + nx;
+            if (this.owner[idx] === s.ownerId) {
+              this.fortOwnerMask[idx] = s.ownerId;
+            }
+          }
+        }
+      } else if (s.type === 'OUTPOST') {
+        for (let dy = -outpostCeil; dy <= outpostCeil; dy++) {
+          for (let dx = -outpostCeil; dx <= outpostCeil; dx++) {
+            if (dx * dx + dy * dy > outpostR2) continue;
+            const nx = s.x + dx;
+            const ny = s.y + dy;
+            if (nx < 0 || nx >= this.gridW || ny < 0 || ny >= this.gridH) continue;
+            const idx = ny * this.gridW + nx;
+            if (this.owner[idx] === s.ownerId) {
+              this.outpostOwnerMask[idx] = s.ownerId;
+            }
+          }
+        }
+      } else if ((s.type === 'TOWN' || s.type === 'CAPITAL') && s.townUpgrade === 'MINT') {
+        for (let dy = -mintCeil; dy <= mintCeil; dy++) {
+          for (let dx = -mintCeil; dx <= mintCeil; dx++) {
+            if (dx * dx + dy * dy > mintR2) continue;
+            const nx = s.x + dx;
+            const ny = s.y + dy;
+            if (nx < 0 || nx >= this.gridW || ny < 0 || ny >= this.gridH) continue;
+            const idx = ny * this.gridW + nx;
+            if (this.owner[idx] === s.ownerId) {
+              this.mintOwnerMask[idx] = s.ownerId;
+            }
           }
         }
       }
     }
+    this.fortAuraDirty = false;
   }
 
   public getCellDefenseMultiplier(
     idx: number,
-    defenderId: number
+    defenderId: number,
+    preSeason?: { winterDefenseBonus: number },
+    preDefender?: Realm,
+    preFortScale?: number
   ): {
     total: number;
     terrainPct: number;
     fortPct: number;
     outpostDefPct: number;
   } {
+    if (this.fortAuraDirty) {
+      this.recomputeFortAura();
+    }
     const terrain = this.map.terrain[idx] as TerrainType;
-    const season = this.getCalendarInfo().config;
+    const season = preSeason ?? this.getCalendarInfo().config;
     const winterTerrainExtra =
       season.winterDefenseBonus > 0 &&
       (terrain === TerrainType.Highlands || terrain === TerrainType.Forest)
@@ -3621,33 +4112,23 @@ export class GameEngine {
         : 0;
     const terrainBonus = (TERRAIN_INFO[terrain]?.defenseBonus ?? 0) + winterTerrainExtra;
 
-    const defender = defenderId > 0 ? this.getRealm(defenderId) : undefined;
-    const fortScale =
-      defender
-        ? (this.hasTech(defender, 'masonry_bastions') ? 1.22 : 1.0) *
-          (this.hasPolicy(defender, 'march_wardens') ? 1.2 : 1.0) *
-          (defender.isPlayer && this.completedLegacies.has('SCIENTIFIC') ? 1.15 : 1.0)
-        : 1.0;
-    const fortBonus =
-      defenderId > 0 && this.fortOwnerMask[idx] === defenderId ? FORT_DEFENSE_BONUS * fortScale : 0;
-    const x = idx % this.gridW;
-    const y = (idx / this.gridW) | 0;
-    const outpostBonus =
-      defenderId > 0 && this.hasFriendlyOutpostNear(defenderId, x, y) ? OUTPOST_DEFENSE_BONUS : 0;
-    let mintBonus = 0;
-    if (defenderId > 0) {
-      for (const s of this.structures) {
-        if (
-          s.ownerId === defenderId &&
-          (s.type === 'TOWN' || s.type === 'CAPITAL') &&
-          s.townUpgrade === 'MINT' &&
-          Math.hypot(s.x - x, s.y - y) <= 6
-        ) {
-          mintBonus = 0.2;
-          break;
-        }
+    let fortBonus = 0;
+    if (defenderId > 0 && this.fortOwnerMask[idx] === defenderId) {
+      let fortScale = preFortScale;
+      if (fortScale === undefined) {
+        const defender = preDefender ?? this.getRealm(defenderId);
+        fortScale = defender
+          ? (this.hasTech(defender, 'masonry_bastions') ? 1.22 : 1.0) *
+            (this.hasPolicy(defender, 'march_wardens') ? 1.2 : 1.0) *
+            (defender.isPlayer && this.completedLegacies.has('SCIENTIFIC') ? 1.15 : 1.0)
+          : 1.0;
       }
+      fortBonus = FORT_DEFENSE_BONUS * fortScale;
     }
+
+    const outpostBonus =
+      defenderId > 0 && this.outpostOwnerMask[idx] === defenderId ? OUTPOST_DEFENSE_BONUS : 0;
+    const mintBonus = defenderId > 0 && this.mintOwnerMask[idx] === defenderId ? 0.2 : 0;
 
     return {
       total: (1 + terrainBonus) * (1 + fortBonus) * (1 + outpostBonus) * (1 + mintBonus),
@@ -3678,25 +4159,25 @@ export class GameEngine {
     let maxFortPct = 0;
     const sampleRadius = 14;
 
+    const season = this.getCalendarInfo().config;
+    const targetRealm = targetOwnerId > 0 ? this.getRealm(targetOwnerId) : undefined;
+
     for (let dy = -sampleRadius; dy <= sampleRadius; dy++) {
       for (let dx = -sampleRadius; dx <= sampleRadius; dx++) {
         const nx = targetX + dx;
         const ny = targetY + dy;
-        if (nx <= 0 || nx >= this.gridW - 1 || ny <= 0 || ny >= this.gridH - 1) continue;
+        if (nx < 0 || nx >= this.gridW || ny < 0 || ny >= this.gridH) continue;
         const nIdx = ny * this.gridW + nx;
         if (this.owner[nIdx] !== targetOwnerId) continue;
 
-        let touchesPlayer = false;
-        for (let d = 0; d < 4; d++) {
-          const adjIdx = (ny + DIRS_4[d][1]) * this.gridW + (nx + DIRS_4[d][0]);
-          if (this.owner[adjIdx] === player.id) {
-            touchesPlayer = true;
-            break;
-          }
-        }
+        const touchesPlayer =
+          (nx > 0 && this.owner[nIdx - 1] === player.id) ||
+          (nx < this.gridW - 1 && this.owner[nIdx + 1] === player.id) ||
+          (ny > 0 && this.owner[nIdx - this.gridW] === player.id) ||
+          (ny < this.gridH - 1 && this.owner[nIdx + this.gridW] === player.id);
         if (touchesPlayer) {
           borderContactCount++;
-          const def = this.getCellDefenseMultiplier(nIdx, targetOwnerId);
+          const def = this.getCellDefenseMultiplier(nIdx, targetOwnerId, season, targetRealm);
           avgTerrainBonus += def.terrainPct;
           if (def.fortPct > maxFortPct) maxFortPct = def.fortPct;
         }
@@ -3704,21 +4185,25 @@ export class GameEngine {
     }
 
     if (borderContactCount === 0) {
-      for (let i = 0; i < this.totalCells; i++) {
-        if (this.owner[i] !== targetOwnerId) continue;
-        const x = i % this.gridW;
-        const y = (i / this.gridW) | 0;
-        if (
-          (x > 0 && this.owner[i - 1] === player.id) ||
-          (x < this.gridW - 1 && this.owner[i + 1] === player.id) ||
-          (y > 0 && this.owner[i - this.gridW] === player.id) ||
-          (y < this.gridH - 1 && this.owner[i + this.gridW] === player.id)
-        ) {
+      const spatial = this.getCachedSpatialData();
+      const canTouchTarget =
+        targetOwnerId === 0
+          ? (spatial.neutralBordersByRealm.get(player.id)?.length ?? 0) > 0
+          : Boolean(spatial.neighborsByRealm.get(player.id)?.has(targetOwnerId));
+      if (!canTouchTarget) return null;
+
+      const knownBorder =
+        targetOwnerId === 0
+          ? spatial.neutralBordersByRealm.get(player.id)
+          : spatial.rivalBordersByPair.get(`${player.id}:${targetOwnerId}`);
+      if (knownBorder && knownBorder.length > 0) {
+        const sampleLen = Math.min(28, knownBorder.length);
+        for (let k = 0; k < sampleLen; k++) {
+          const cellIdx = knownBorder[k];
           borderContactCount++;
-          const def = this.getCellDefenseMultiplier(i, targetOwnerId);
+          const def = this.getCellDefenseMultiplier(cellIdx, targetOwnerId, season, targetRealm);
           avgTerrainBonus += def.terrainPct;
           if (def.fortPct > maxFortPct) maxFortPct = def.fortPct;
-          if (borderContactCount >= 28) break;
         }
       }
     }
@@ -3726,7 +4211,7 @@ export class GameEngine {
     if (borderContactCount === 0) return null;
 
     const committedTroops = Math.max(10, Math.floor(player.troops * allocationPct));
-    const cellDef = this.getCellDefenseMultiplier(idx, targetOwnerId);
+    const cellDef = this.getCellDefenseMultiplier(idx, targetOwnerId, season, targetRealm);
     const terrainPct =
       borderContactCount > 0
         ? Math.round((avgTerrainBonus / borderContactCount + cellDef.terrainPct) * 0.5)
@@ -3735,19 +4220,39 @@ export class GameEngine {
     const totalDefenseMult =
       (1 + terrainPct / 100) * (1 + fortPct / 100) * (1 + cellDef.outpostDefPct / 100);
 
-    // Check attacker micro bonuses (Corridor + Outpost)
+    // Check attacker micro bonuses matching processOffensives (Corridor + Outpost + Claim + Legacy + Stability)
+    let attackerCorridorBonusPct = 0;
     const corridor = this.findCorridorCovering(player.id, targetX, targetY);
-    const attackerCorridorBonusPct = corridor ? Math.round(CORRIDOR_ATTACK_BONUS * 100) : 0;
+    if (corridor) {
+      const { dist } = pointToSegmentDist(
+        targetX,
+        targetY,
+        corridor.startX,
+        corridor.startY,
+        corridor.endX,
+        corridor.endY
+      );
+      if (dist <= CORRIDOR_WIDTH) {
+        attackerCorridorBonusPct = Math.round(CORRIDOR_ATTACK_BONUS * 100);
+      }
+    }
     const attackerOutpostBonusPct = this.hasFriendlyOutpostNear(player.id, targetX, targetY)
       ? Math.round(OUTPOST_ATTACK_BONUS * 100)
       : 0;
+    const claimAtkMult = targetOwnerId > 0 && this.getClaimSec(player.id, targetOwnerId) > 0 ? 1.1 : 1.0;
+    const legAtkMult = this.completedLegacies.has('MILITARY') ? 1.12 : 1.0;
+    const stabAtkMult = player.stability < 45 ? (player.stability < 25 ? 0.8 : 0.9) : 1.0;
     const attackerPunchMult =
-      (1 + attackerCorridorBonusPct / 100) * (1 + attackerOutpostBonusPct / 100);
+      (1 + attackerCorridorBonusPct / 100) *
+      (1 + attackerOutpostBonusPct / 100) *
+      claimAtkMult *
+      legAtkMult *
+      stabAtkMult;
 
     const canRaidCaravan = this.caravans.some(
       (c) =>
         c.ownerId !== player.id &&
-        !this.areAllied(player.id, c.ownerId) &&
+        this.areAtWar(player.id, c.ownerId) &&
         Math.hypot(c.x - targetX, c.y - targetY) < 9
     );
 
@@ -3759,7 +4264,7 @@ export class GameEngine {
         targetOwnerId: 0,
         targetName: 'Unclaimed Frontier',
         committedTroops,
-        defenderLocalStrength: Math.round(12.5 * totalDefenseMult),
+        defenderLocalStrength: Math.round(16.5 * totalDefenseMult),
         terrain,
         terrainLabel: TERRAIN_INFO[terrain].label,
         terrainDefensePct: terrainPct,
@@ -3770,7 +4275,7 @@ export class GameEngine {
         attackerOutpostBonusPct,
         totalDefenseMult,
         verdict: 'UNCLAIMED',
-        estimatedRatioText: `~${Math.max(4, Math.round((committedTroops * attackerPunchMult) / (12.5 * totalDefenseMult)))} tiles`,
+        estimatedRatioText: `~${Math.max(4, Math.round((committedTroops * attackerPunchMult) / (16.5 * totalDefenseMult)))} tiles`,
         borderContactCount,
         canRaidCaravan: false,
       };
@@ -3892,6 +4397,32 @@ export class GameEngine {
                 : `At Peace — click/drag to declare war (${this.diffConfig.warDeclareCountdownSec}s countdown)`,
           };
         }
+        if (check.reason === 'COALITION') {
+          return {
+            valid: true,
+            targetX,
+            targetY,
+            targetOwnerId: defender.id,
+            targetName: defender.name,
+            committedTroops,
+            defenderLocalStrength: Math.round(defender.troops),
+            terrain,
+            terrainLabel: TERRAIN_INFO[terrain].label,
+            terrainDefensePct: terrainPct,
+            fortDefensePct: fortPct,
+            garrisonTroopsBlocking: 0,
+            enemyRegimentTroops: 0,
+            attackerCorridorBonusPct,
+            attackerOutpostBonusPct,
+            totalDefenseMult,
+            verdict: 'COALITION',
+            estimatedRatioText: 'Coalition Partner',
+            borderContactCount,
+            canRaidCaravan: false,
+            isAllied: true,
+            pactWarningText: 'Shared Coalition partner — cannot attack while united.',
+          };
+        }
         if (check.reason === 'WAR_COUNTDOWN') {
           const pair = this.getPairState(player.id, defender.id);
           return {
@@ -3929,15 +4460,21 @@ export class GameEngine {
     const blockingGarrison = this.findDefendingGarrisonForCell(defender.id, targetX, targetY);
     const garrisonTroopsBlocking = blockingGarrison ? Math.floor(blockingGarrison.stationedTroops) : 0;
 
-    const enemyRegs = this.findEnemyRegimentsNear(defender.id, targetX, targetY, 10);
+    const enemyRegs = this.findEnemyRegimentsNear(defender.id, targetX, targetY, 5.0);
+    const leadReg = enemyRegs.length > 0 ? enemyRegs[0] : null;
     const enemyRegimentTroops = Math.floor(enemyRegs.reduce((sum, r) => sum + r.troops, 0));
 
+    const garScale = this.getGarrisonTechScale(defender);
+    const garMult = blockingGarrison ? 1 + GARRISON_DEFENSE_BONUS * garScale : 1.0;
+    const regMult = leadReg
+      ? REGIMENT_SPECS[leadReg.unitClass].defenseMult * (1 + leadReg.entrenchProgress * 0.45)
+      : 1.0;
     const defenderFrontShare = Math.min(0.82, 0.32 + borderContactCount * 0.013);
     const defenderEffective = Math.max(
       45,
       (defender.troops * defenderFrontShare +
-        garrisonTroopsBlocking * (1 + GARRISON_DEFENSE_BONUS) +
-        enemyRegimentTroops * 1.25) *
+        garrisonTroopsBlocking * garMult +
+        enemyRegimentTroops * regMult) *
         totalDefenseMult
     );
     const effectiveAttack = committedTroops * attackerPunchMult;
@@ -4088,6 +4625,8 @@ export class GameEngine {
             );
           } else if (check.reason === 'ALLIANCE') {
             this.setAlert('Allied realm — break your Alliance in the Council first.', 'crimson');
+          } else if (check.reason === 'COALITION') {
+            this.setAlert('Coalition partner — cannot attack united Coalition members.', 'crimson');
           } else if (check.reason === 'WAR_COUNTDOWN') {
             this.setAlert(
               `War declared — hostilities unlock in ${Math.ceil(check.remainingSec ?? 0)}s.`,
@@ -4455,15 +4994,29 @@ export class GameEngine {
 
     const targetIdx = port.rallyY * this.gridW + port.rallyX;
     const targetOwnerId = this.owner[targetIdx];
-    if (targetOwnerId > 0 && targetOwnerId !== owner.id && !this.areAtWar(owner.id, targetOwnerId)) {
+    if (targetOwnerId === owner.id) {
       if (owner.isPlayer) {
-        const targetRealm = this.getRealm(targetOwnerId);
         this.setAlert(
-          `Declare War on ${targetRealm?.name ?? 'that realm'} before invading their coast!`,
-          'crimson'
+          'Target rally lies inside your own territory — set a hostile or neutral shore.',
+          'gold'
         );
       }
       return false;
+    }
+    if (targetOwnerId > 0) {
+      const check = this.canAttackRealm(owner.id, targetOwnerId);
+      if (check.counterAttack) {
+        this.escalateCounterAttackToWar(owner.id, targetOwnerId, false);
+      } else if (!check.ok) {
+        if (owner.isPlayer) {
+          const targetRealm = this.getRealm(targetOwnerId);
+          this.setAlert(
+            `Declare War on ${targetRealm?.name ?? 'that realm'} before invading their coast!`,
+            'crimson'
+          );
+        }
+        return false;
+      }
     }
 
     const freeGold = owner.isPlayer && this.godMode.infiniteGold;
@@ -4585,8 +5138,19 @@ export class GameEngine {
       }
     }
 
-    if (this.areAtWar(playerId, targetOwnerId)) {
-      this.setAlert(`Currently at war with ${target.name} — Sue for Peace in the Council first.`, 'gold');
+    if (this.getAllianceBetween(playerId, targetOwnerId)) {
+      this.setAlert(`Allied with ${target.name} — manage Alliances inside Statecraft Council → Diplomacy.`, 'azure');
+      return false;
+    }
+
+    const pair = this.getPairState(playerId, targetOwnerId);
+    if (pair.state === 'WAR' || pair.state === 'DECLARED') {
+      this.setAlert(
+        pair.state === 'DECLARED'
+          ? `War Declaration countdown active with ${target.name} — cannot sign a Pact now.`
+          : `Currently at war with ${target.name} — Sue for Peace in the Council first.`,
+        'gold'
+      );
       return false;
     }
 
@@ -4669,6 +5233,15 @@ export class GameEngine {
     pact.breakCountdown = PACT_BREAK_WARNING_SEC;
     pact.brokenByRealmId = breakerId;
     this.territoryDirty = true;
+    this.diplomacyBordersDirty = true;
+    this.diplomaticDispatchQueue = this.diplomaticDispatchQueue.filter(
+      (d) =>
+        !(
+          d.kind === 'PACT_RENEW' &&
+          ((d.sourceRealmId === pact.realmA && d.targetRealmId === pact.realmB) ||
+            (d.sourceRealmId === pact.realmB && d.targetRealmId === pact.realmA))
+        )
+    );
     const otherId = pact.realmA === breakerId ? pact.realmB : pact.realmA;
     const breaker = this.getRealm(breakerId);
     const other = this.getRealm(otherId);
@@ -4722,6 +5295,7 @@ export class GameEngine {
     });
     this.adjustRelation(realmA, realmB, 22);
     this.adjustRelation(realmB, realmA, 22);
+    this.diplomacyBordersDirty = true;
     const ra = this.getRealm(realmA);
     const rb = this.getRealm(realmB);
     if (ra && rb) {
@@ -4737,7 +5311,18 @@ export class GameEngine {
 
   // --- ROYAL ECONOMY, TAX POLICY, TOWN UPGRADES & FISCAL DECREES ---
 
-  public computeRealmEconomyBreakdown(realm: Realm): {
+  public computeRealmEconomyBreakdown(
+    realm: Realm,
+    preSeason?: SeasonConfig,
+    preStats?: {
+      nodeGoldSum: number;
+      controlledNodesCount: number;
+      marketCount: number;
+      granaryCount: number;
+      mintCount: number;
+      regUpkeepBase: number;
+    }
+  ): {
     taxGoldPerSec: number;
     nodeGoldPerSec: number;
     townGoldPerSec: number;
@@ -4750,7 +5335,7 @@ export class GameEngine {
     mintCount: number;
   } {
     const policy = TAX_POLICIES[realm.taxPolicy];
-    const season = this.getCalendarInfo().config;
+    const season = preSeason ?? this.getCalendarInfo().config;
     const stabilityTaxMult = this.getStabilityYieldMult(realm.stability);
     const feudalPenalty = this.hasPolicy(realm, 'feudal_levies') ? 0.9 : 1.0;
     const econLegacyMult = realm.isPlayer && this.completedLegacies.has('ECONOMIC') ? 1.2 : 1.0;
@@ -4764,32 +5349,39 @@ export class GameEngine {
 
     let nodeGoldPerSec = 0;
     let controlledNodesCount = 0;
-    for (const node of this.map.resourceNodes) {
-      if (this.owner[node.y * this.gridW + node.x] === realm.id) {
-        nodeGoldPerSec += node.goldPerSec * econLegacyMult;
-        controlledNodesCount++;
+    if (preStats) {
+      nodeGoldPerSec = preStats.nodeGoldSum * econLegacyMult;
+      controlledNodesCount = preStats.controlledNodesCount;
+    } else {
+      for (const node of this.map.resourceNodes) {
+        if (this.owner[node.y * this.gridW + node.x] === realm.id) {
+          nodeGoldPerSec += node.goldPerSec * econLegacyMult;
+          controlledNodesCount++;
+        }
       }
     }
 
-    let townGoldPerSec = 0;
+    const merchantTownBoost = this.hasPolicy(realm, 'merchant_charters') ? 1.15 : 1.0;
     let marketCount = 0;
     let granaryCount = 0;
     let mintCount = 0;
-    const merchantTownBoost = this.hasPolicy(realm, 'merchant_charters') ? 1.15 : 1.0;
-    for (const s of this.structures) {
-      if (s.ownerId !== realm.id) continue;
-      if (s.type !== 'TOWN' && s.type !== 'CAPITAL') continue;
-      if (s.townUpgrade === 'MARKET') {
-        marketCount++;
-        townGoldPerSec += TOWN_UPGRADES.MARKET.goldPerSec * merchantTownBoost * econLegacyMult;
-      } else if (s.townUpgrade === 'GRANARY') {
-        granaryCount++;
-        townGoldPerSec += TOWN_UPGRADES.GRANARY.goldPerSec;
-      } else if (s.townUpgrade === 'MINT') {
-        mintCount++;
-        townGoldPerSec += TOWN_UPGRADES.MINT.goldPerSec * merchantTownBoost * econLegacyMult;
+    if (preStats) {
+      marketCount = preStats.marketCount;
+      granaryCount = preStats.granaryCount;
+      mintCount = preStats.mintCount;
+    } else {
+      for (const s of this.structures) {
+        if (s.ownerId !== realm.id) continue;
+        if (s.type !== 'TOWN' && s.type !== 'CAPITAL') continue;
+        if (s.townUpgrade === 'MARKET') marketCount++;
+        else if (s.townUpgrade === 'GRANARY') granaryCount++;
+        else if (s.townUpgrade === 'MINT') mintCount++;
       }
     }
+    const townGoldPerSec =
+      marketCount * TOWN_UPGRADES.MARKET.goldPerSec * merchantTownBoost * econLegacyMult +
+      granaryCount * TOWN_UPGRADES.GRANARY.goldPerSec +
+      mintCount * TOWN_UPGRADES.MINT.goldPerSec * merchantTownBoost * econLegacyMult;
 
     const freeGold = realm.isPlayer && this.godMode.infiniteGold;
     const upkeepMult =
@@ -4797,9 +5389,13 @@ export class GameEngine {
       (this.hasPolicy(realm, 'professional_drill') ? 1.15 : 1.0);
     let upkeepPerSec = 0;
     if (!freeGold) {
-      for (const reg of this.regiments) {
-        if (reg.ownerId === realm.id) {
-          upkeepPerSec += REGIMENT_UPKEEP_PER_SEC[reg.unitClass] * upkeepMult;
+      if (preStats) {
+        upkeepPerSec = preStats.regUpkeepBase * upkeepMult;
+      } else {
+        for (const reg of this.regiments) {
+          if (reg.ownerId === realm.id) {
+            upkeepPerSec += REGIMENT_UPKEEP_PER_SEC[reg.unitClass] * upkeepMult;
+          }
         }
       }
     }
@@ -4854,6 +5450,9 @@ export class GameEngine {
 
     if (!freeGold) realm.gold -= spec.cost;
     s.townUpgrade = upgrade;
+    if (upgrade === 'MINT') {
+      this.fortAuraDirty = true;
+    }
     this.recomputeRealmCap(realm);
 
     if (realm.isPlayer) {
@@ -4879,7 +5478,10 @@ export class GameEngine {
     }
     player.gold += WAR_BOND_GRANT;
     player.warBondStacks++;
-    player.warBondDebtSec = WAR_BOND_DURATION_SEC;
+    player.warBondDebtSec =
+      player.warBondStacks === 1
+        ? WAR_BOND_DURATION_SEC
+        : Math.max(WAR_BOND_DURATION_SEC * 0.6, Math.round((player.warBondDebtSec + WAR_BOND_DURATION_SEC) * 0.5));
     this.spawnParticles(player.centroidX, player.centroidY, '#E5A93C', 14);
     this.addCallout(player.centroidX, player.centroidY - 2, `+${WAR_BOND_GRANT}g BOND`, '#E5A93C');
     this.setAlert(
@@ -4941,17 +5543,72 @@ export class GameEngine {
 
   private stepSimulation(dt: number, isDemo: boolean): void {
     this.elapsedSec += dt;
+    this.stageElapsedSec += dt;
+    if (this.fortAuraDirty) {
+      this.recomputeFortAura();
+    }
     const era = this.getGrowthEraInfo(isDemo);
+    const season = this.getCalendarInfo().config;
+
+    this.simNodeGoldSum.fill(0);
+    this.simNodeCount.fill(0);
+    this.simMarketCount.fill(0);
+    this.simGranaryCount.fill(0);
+    this.simMintCount.fill(0);
+    this.simRegUpkeepBase.fill(0);
+
+    for (const node of this.map.resourceNodes) {
+      const nOwner = this.owner[node.y * this.gridW + node.x];
+      if (nOwner > 0 && nOwner < 256) {
+        this.simNodeGoldSum[nOwner] += node.goldPerSec;
+        this.simNodeCount[nOwner]++;
+      }
+    }
+    for (const s of this.structures) {
+      if (s.ownerId > 0 && s.ownerId < 256 && (s.type === 'TOWN' || s.type === 'CAPITAL')) {
+        if (s.townUpgrade === 'MARKET') this.simMarketCount[s.ownerId]++;
+        else if (s.townUpgrade === 'GRANARY') this.simGranaryCount[s.ownerId]++;
+        else if (s.townUpgrade === 'MINT') this.simMintCount[s.ownerId]++;
+      }
+    }
+    for (const reg of this.regiments) {
+      if (reg.ownerId > 0 && reg.ownerId < 256) {
+        this.simRegUpkeepBase[reg.ownerId] += REGIMENT_UPKEEP_PER_SEC[reg.unitClass];
+      }
+    }
 
     for (const r of this.realms) {
       if (!r.alive) continue;
       if (r.tileCount <= 0) {
-        r.alive = false;
+        this.handleRealmEliminated(r, this.getPlayer() ?? r, isDemo);
         continue;
       }
-      const { ratePerSec } = this.computeGrowthRate(r, isDemo);
-      r.troops = Math.min(r.maxTroops, r.troops + ratePerSec * dt);
-      const econ = this.computeRealmEconomyBreakdown(r);
+      const rid = r.id;
+      const validBucket = rid > 0 && rid < 256;
+      const { ratePerSec } = this.computeGrowthRate(
+        r,
+        isDemo,
+        era,
+        season,
+        validBucket ? this.simGranaryCount[rid] : undefined
+      );
+      if (r.troops < r.maxTroops) {
+        r.troops = Math.min(r.maxTroops, r.troops + ratePerSec * dt);
+      }
+      const econ = this.computeRealmEconomyBreakdown(
+        r,
+        season,
+        validBucket
+          ? {
+              nodeGoldSum: this.simNodeGoldSum[rid],
+              controlledNodesCount: this.simNodeCount[rid],
+              marketCount: this.simMarketCount[rid],
+              granaryCount: this.simGranaryCount[rid],
+              mintCount: this.simMintCount[rid],
+              regUpkeepBase: this.simRegUpkeepBase[rid],
+            }
+          : undefined
+      );
       r.nodeGoldPerSec = econ.nodeGoldPerSec;
       r.gold = Math.max(0, r.gold + econ.netGoldPerSec * dt);
       if (r.warBondDebtSec > 0) {
@@ -4967,7 +5624,7 @@ export class GameEngine {
 
       if (!isDemo && r.isPlayer) {
         if (this.godMode.infiniteGold && r.gold < 9999) r.gold = 9999;
-        if (this.godMode.infiniteTroops) r.troops = r.maxTroops;
+        if (this.godMode.infiniteTroops && r.troops < r.maxTroops) r.troops = r.maxTroops;
         if (this.godMode.instantCooldowns) r.expandCooldown = 0;
       }
 
@@ -5031,6 +5688,9 @@ export class GameEngine {
     this.updateGrandSimulation(dt, isDemo);
     this.updateRegiments(dt, isDemo);
     this.updateStructures(dt, isDemo);
+    if (this.fortAuraDirty) {
+      this.recomputeFortAura();
+    }
     this.updateCaravans(dt, isDemo);
     this.updateSeaConvoys(dt, isDemo);
     this.updateFleets(dt, isDemo);
@@ -5055,7 +5715,9 @@ export class GameEngine {
       this.centroidTimer = 0;
       this.recomputeCentroids();
       if (!isDemo) {
-        this.checkVictoryOrDefeat();
+        if (this.phase === 'PLAYING') {
+          this.checkVictoryOrDefeat();
+        }
       } else {
         const alive = this.realms.filter((r) => r.alive);
         const top = alive.reduce((a, b) => (a.tileCount > b.tileCount ? a : b), alive[0]);
@@ -5068,6 +5730,13 @@ export class GameEngine {
 
   private processOffensives(isDemo: boolean): void {
     let anyCapture = false;
+    const era = this.getGrowthEraInfo(isDemo);
+    const eraCap = era.id === 'OPENING' ? 3 : era.id === 'ENDGAME' ? 9 : 5;
+    const season = this.getCalendarInfo().config;
+    const cacheFresh =
+      !this.territoryDirty && this.spatialCache.isFresh(this.elapsedSec, 0.25)
+        ? this.spatialCache.getCached()
+        : null;
 
     for (let oi = this.offensives.length - 1; oi >= 0; oi--) {
       const off = this.offensives[oi];
@@ -5087,7 +5756,24 @@ export class GameEngine {
         continue;
       }
 
-      const frontier = this.findBorderCells(off.attackerId, off.targetOwnerId);
+      let frontier: number[];
+      if (!anyCapture && cacheFresh) {
+        if (off.targetOwnerId === 0) {
+          frontier = cacheFresh.neutralBordersByRealm.get(off.attackerId) ?? [];
+        } else {
+          const cachedPair = cacheFresh.rivalBordersByPair.get(
+            `${off.attackerId}:${off.targetOwnerId}`
+          );
+          frontier = !cachedPair
+            ? []
+            : cachedPair.length < 480
+              ? cachedPair
+              : this.findBorderCells(off.attackerId, off.targetOwnerId);
+        }
+      } else {
+        frontier = this.findBorderCells(off.attackerId, off.targetOwnerId);
+      }
+
       off.frontierCells = frontier;
       if (frontier.length === 0) {
         attacker.troops = Math.min(attacker.maxTroops, attacker.troops + off.troopsRemaining);
@@ -5101,11 +5787,38 @@ export class GameEngine {
             null
           : null;
 
-      // Score frontier cells: Corridor channels aggressively along the plotted corridor spine!
-      const scored = frontier.map((idx) => {
+      const defender = off.targetOwnerId > 0 ? this.getRealm(off.targetOwnerId) : undefined;
+      const fortScale = defender
+        ? (this.hasTech(defender, 'masonry_bastions') ? 1.22 : 1.0) *
+          (this.hasPolicy(defender, 'march_wardens') ? 1.2 : 1.0) *
+          (defender.isPlayer && this.completedLegacies.has('SCIENTIFIC') ? 1.15 : 1.0)
+        : 1.0;
+
+      const corridorSpeedBoost = activeCorridor ? 1.28 : 1.0;
+      const maxCapturesPerTick = Math.min(
+        frontier.length,
+        Math.max(1, Math.min(eraCap, Math.ceil((off.troopsRemaining / 95) * corridorSpeedBoost)))
+      );
+
+      // Partial top-K selection (k <= 9) avoids full O(N log N) sorting and object allocations
+      const k = maxCapturesPerTick;
+      const bestIdx = new Int32Array(k);
+      const bestScore = new Float64Array(k);
+      bestScore.fill(Infinity);
+      let worstPos = 0;
+      let worstScore = Infinity;
+
+      for (let fi = 0; fi < frontier.length; fi++) {
+        const idx = frontier[fi];
         const x = idx % this.gridW;
         const y = (idx / this.gridW) | 0;
-        const def = this.getCellDefenseMultiplier(idx, off.targetOwnerId).total;
+        const def = this.getCellDefenseMultiplier(
+          idx,
+          off.targetOwnerId,
+          season,
+          defender,
+          fortScale
+        ).total;
         const jitter = this.rng.next() * 3.8;
 
         let score: number;
@@ -5119,7 +5832,6 @@ export class GameEngine {
             activeCorridor.endY
           );
           const distToTip = Math.hypot(x - activeCorridor.endX, y - activeCorridor.endY);
-          // Strong lane-channeling along corridor axis!
           score = seg.dist * 2.6 + distToTip * 0.55 + def * 2.2 + jitter;
         } else {
           const dist = Math.hypot(x - off.focusX, y - off.focusY);
@@ -5127,25 +5839,46 @@ export class GameEngine {
             ? dist * 1.45 + def * 3.5 + jitter
             : dist * 0.22 + def * 2.5 + jitter;
         }
-        return { idx, score };
-      });
-      scored.sort((a, b) => a.score - b.score);
 
-      const defender = off.targetOwnerId > 0 ? this.getRealm(off.targetOwnerId) : undefined;
-      const era = this.getGrowthEraInfo(isDemo);
-      const eraCap = era.id === 'OPENING' ? 3 : era.id === 'ENDGAME' ? 9 : 5;
-      const corridorSpeedBoost = activeCorridor ? 1.28 : 1.0;
-      const maxCapturesPerTick = Math.min(
-        scored.length,
-        Math.max(1, Math.min(eraCap, Math.ceil((off.troopsRemaining / 95) * corridorSpeedBoost)))
-      );
+        if (score < worstScore) {
+          bestIdx[worstPos] = idx;
+          bestScore[worstPos] = score;
+          worstPos = 0;
+          worstScore = bestScore[0];
+          for (let j = 1; j < k; j++) {
+            if (bestScore[j] > worstScore) {
+              worstScore = bestScore[j];
+              worstPos = j;
+            }
+          }
+        }
+      }
+
+      for (let i = 1; i < k; i++) {
+        const ti = bestIdx[i];
+        const ts = bestScore[i];
+        let j = i - 1;
+        while (j >= 0 && bestScore[j] > ts) {
+          bestIdx[j + 1] = bestIdx[j];
+          bestScore[j + 1] = bestScore[j];
+          j--;
+        }
+        bestIdx[j + 1] = ti;
+        bestScore[j + 1] = ts;
+      }
 
       let capturedCount = 0;
-      for (let i = 0; i < maxCapturesPerTick; i++) {
-        const cellIdx = scored[i].idx;
+      for (let i = 0; i < k; i++) {
+        const cellIdx = bestIdx[i];
         const cx = cellIdx % this.gridW;
         const cy = (cellIdx / this.gridW) | 0;
-        const defInfo = this.getCellDefenseMultiplier(cellIdx, off.targetOwnerId);
+        const defInfo = this.getCellDefenseMultiplier(
+          cellIdx,
+          off.targetOwnerId,
+          season,
+          defender,
+          fortScale
+        );
 
         // Attacker micro multipliers: Corridor (+18%) & Temporary Outpost (+25%)
         let atkMult = 1.0;
@@ -5160,7 +5893,7 @@ export class GameEngine {
           );
           if (dist <= CORRIDOR_WIDTH) atkMult *= 1 + CORRIDOR_ATTACK_BONUS;
         }
-        const nearFriendlyOutpost = this.hasFriendlyOutpostNear(attacker.id, cx, cy);
+        const nearFriendlyOutpost = this.outpostOwnerMask[cellIdx] === attacker.id;
         if (nearFriendlyOutpost) {
           atkMult *= 1 + OUTPOST_ATTACK_BONUS;
         }
@@ -5224,19 +5957,26 @@ export class GameEngine {
         }
 
         // Spend troops (with 8% field-straggler recovery when supported by a Temporary Outpost!)
-        if (!(attacker.isPlayer && this.godMode.infiniteTroops)) {
-          const netSpent = nearFriendlyOutpost ? effectiveCost * 0.92 : effectiveCost;
-          off.troopsRemaining -= netSpent;
-        }
+        const actualAttackerLoss =
+          attacker.isPlayer && this.godMode.infiniteTroops
+            ? 0
+            : nearFriendlyOutpost
+              ? effectiveCost * 0.92
+              : effectiveCost;
+        off.troopsRemaining -= actualAttackerLoss;
 
+        let defenderLoss = 0;
         if (defender && defender.alive) {
-          const defenderLoss =
+          const rawDefenderLoss =
             effectiveCost * (0.8 / (defInfo.total * garrisonEntrenchMult * regDefenseMult));
           if (defendingReg) {
-            defendingReg.troops = Math.max(0, defendingReg.troops - defenderLoss * 0.85);
+            const nextRegTroops = Math.max(0, defendingReg.troops - rawDefenderLoss * 0.85);
+            defenderLoss = defendingReg.troops - nextRegTroops;
+            defendingReg.troops = nextRegTroops;
             defendingReg.morale = Math.max(10, defendingReg.morale - 1.2);
           } else if (defendingGarrison) {
-            const absorbed = Math.min(defendingGarrison.stationedTroops, defenderLoss);
+            const absorbed = Math.min(defendingGarrison.stationedTroops, rawDefenderLoss);
+            defenderLoss = absorbed;
             defendingGarrison.stationedTroops -= absorbed;
             if (defendingGarrison.stationedTroops <= 1) {
               defendingGarrison.stationedTroops = 0;
@@ -5250,7 +5990,9 @@ export class GameEngine {
               }
             }
           } else {
-            defender.troops = Math.max(0, defender.troops - defenderLoss);
+            const nextDefTroops = Math.max(0, defender.troops - rawDefenderLoss);
+            defenderLoss = defender.troops - nextDefTroops;
+            defender.troops = nextDefTroops;
           }
           defender.tileCount = Math.max(0, defender.tileCount - 1);
         }
@@ -5261,7 +6003,7 @@ export class GameEngine {
         anyCapture = true;
         this.recentConqueredTiles.set(attacker.id, (this.recentConqueredTiles.get(attacker.id) ?? 0) + 1);
         if (defender) {
-          this.recordWarCasualties(attacker.id, defender.id, effectiveCost, effectiveCost * 0.8, 1);
+          this.recordWarCasualties(attacker.id, defender.id, actualAttackerLoss, defenderLoss, 1);
         }
 
         this.handleTileStructureCapture(cellIdx, attacker, isDemo);
@@ -5283,11 +6025,13 @@ export class GameEngine {
 
     if (anyCapture) {
       this.territoryDirty = true;
+      this.unreachableCaravanPairs.clear();
+      this.spatialCache.invalidate();
     }
   }
 
   private handleTileStructureCapture(cellIdx: number, attacker: Realm, isDemo: boolean): void {
-    let fortRemoved = false;
+    let auraDirty = false;
     for (let i = this.structures.length - 1; i >= 0; i--) {
       const s = this.structures[i];
       if (s.idx === cellIdx && s.ownerId !== attacker.id) {
@@ -5296,7 +6040,7 @@ export class GameEngine {
         const prevOwner = this.getRealm(s.ownerId);
 
         if (s.type === 'FORT') {
-          fortRemoved = true;
+          auraDirty = true;
           this.structures.splice(i, 1);
           if (!isDemo) {
             this.spawnParticles(x, y, '#F97316', 16);
@@ -5305,6 +6049,7 @@ export class GameEngine {
             this.hitstopTimer = 0.036;
           }
         } else if (s.type === 'GARRISON' || s.type === 'OUTPOST') {
+          if (s.type === 'OUTPOST') auraDirty = true;
           this.selectedGarrisonIds = this.selectedGarrisonIds.filter((id) => id !== s.id);
           if (this.selectedGarrisonId === s.id) {
             this.selectedGarrisonId =
@@ -5324,12 +6069,47 @@ export class GameEngine {
             this.triggerShake(3.2, 0.18);
           }
         } else if (s.type === 'CAPITAL') {
+          if (s.townUpgrade === 'MINT') auraDirty = true;
           const loot = Math.min(180, Math.max(55, Math.round((prevOwner?.gold ?? 80) * 0.45)));
           attacker.gold += loot;
           if (prevOwner) prevOwner.gold = Math.max(0, prevOwner.gold - loot);
           s.ownerId = attacker.id;
           s.type = 'TOWN';
           if (this.selectedTownId === s.id && !attacker.isPlayer) this.selectedTownId = null;
+
+          // Relocate the defender's capital to a remaining owned town or tile
+          if (prevOwner && prevOwner.alive && prevOwner.capitalIdx === cellIdx) {
+            let bestTown: Structure | null = null;
+            let bestDist = Infinity;
+            for (const cand of this.structures) {
+              if (cand.id === s.id || cand.ownerId !== prevOwner.id) continue;
+              if (cand.type === 'TOWN' || cand.type === 'PORT') {
+                const d = (cand.x - x) * (cand.x - x) + (cand.y - y) * (cand.y - y);
+                if (cand.type === 'TOWN' && (!bestTown || bestTown.type !== 'TOWN' || d < bestDist)) {
+                  bestTown = cand;
+                  bestDist = d;
+                } else if (!bestTown || (bestTown.type !== 'TOWN' && d < bestDist)) {
+                  bestTown = cand;
+                  bestDist = d;
+                }
+              }
+            }
+            if (bestTown) {
+              bestTown.type = 'CAPITAL';
+              prevOwner.capitalIdx = bestTown.idx;
+              this.recomputeRealmCap(prevOwner);
+            } else {
+              let fallbackIdx = -1;
+              for (let ci = 0; ci < this.totalCells; ci++) {
+                if (this.owner[ci] === prevOwner.id) {
+                  fallbackIdx = ci;
+                  break;
+                }
+              }
+              prevOwner.capitalIdx = fallbackIdx;
+            }
+          }
+
           if (!isDemo) {
             this.spawnParticles(x, y, '#E5A93C', 22);
             this.addCallout(x, y - 2, `CAPITAL LOOT +${loot}g`, '#E5A93C');
@@ -5338,6 +6118,7 @@ export class GameEngine {
             if (attacker.isPlayer) audioEngine.playCaravanGold(true);
           }
         } else {
+          if (s.townUpgrade === 'MINT') auraDirty = true;
           s.ownerId = attacker.id;
           s.rallyX = null;
           s.rallyY = null;
@@ -5353,8 +6134,8 @@ export class GameEngine {
         }
       }
     }
-    if (fortRemoved) {
-      this.recomputeFortAura();
+    if (auraDirty) {
+      this.fortAuraDirty = true;
     }
   }
 
@@ -5386,10 +6167,52 @@ export class GameEngine {
       (d) => d.sourceRealmId !== defeated.id && d.targetRealmId !== defeated.id
     );
     this.aiMemory.delete(defeated.id);
+    this.recentConqueredTiles.delete(defeated.id);
     this.corridors = this.corridors.filter((c) => c.ownerId !== defeated.id);
     this.regiments = this.regiments.filter((r) => r.ownerId !== defeated.id);
+    this.fleets = this.fleets.filter((f) => f.ownerId !== defeated.id);
+    this.caravans = this.caravans.filter((c) => c.ownerId !== defeated.id && c.partnerOwnerId !== defeated.id);
+    this.seaConvoys = this.seaConvoys.filter((c) => c.ownerId !== defeated.id && c.partnerOwnerId !== defeated.id);
+
+    for (let i = this.offensives.length - 1; i >= 0; i--) {
+      const off = this.offensives[i];
+      if (off.attackerId === defeated.id || off.targetOwnerId === defeated.id) {
+        if (off.attackerId !== defeated.id) {
+          const atk = this.getRealm(off.attackerId);
+          if (atk && atk.alive && off.troopsRemaining > 0) {
+            atk.troops = Math.min(atk.maxTroops, atk.troops + off.troopsRemaining);
+          }
+        }
+        this.offensives.splice(i, 1);
+      }
+    }
+
+    for (let i = this.structures.length - 1; i >= 0; i--) {
+      const s = this.structures[i];
+      if (s.ownerId === defeated.id) {
+        if (s.type === 'FORT' || s.type === 'OUTPOST' || s.townUpgrade === 'MINT') {
+          this.fortAuraDirty = true;
+        }
+        if (this.selectedPortId === s.id) this.selectedPortId = null;
+        if (this.selectedTownId === s.id) this.selectedTownId = null;
+        this.selectedGarrisonIds = this.selectedGarrisonIds.filter((id) => id !== s.id);
+        if (this.selectedGarrisonId === s.id) {
+          this.selectedGarrisonId =
+            this.selectedGarrisonIds.length > 0
+              ? this.selectedGarrisonIds[this.selectedGarrisonIds.length - 1]
+              : null;
+        }
+        this.structures.splice(i, 1);
+      }
+    }
+
+    this.diplomacyBordersDirty = true;
+    this.territoryDirty = true;
+    this.unreachableCaravanPairs.clear();
+    this.spatialCache.invalidate();
+
     if (!isDemo) {
-      if (conqueror.isPlayer) {
+      if (conqueror.isPlayer && !defeated.isPlayer) {
         this.setAlert(`${defeated.name} has fallen to your Crown!`, 'gold');
         audioEngine.playCaravanGold(true);
       } else if (defeated.isPlayer) {
@@ -5412,6 +6235,7 @@ export class GameEngine {
             this.addCallout(s.x, s.y - 2, 'OUTPOST PACKED', '#94A3B8');
           }
           this.structures.splice(i, 1);
+          this.fortAuraDirty = true;
           continue;
         }
       }
@@ -5436,33 +6260,49 @@ export class GameEngine {
   }
 
   private trySpawnCaravan(origin: Structure): void {
-    const realmCaravans = this.caravans.filter((c) => c.ownerId === origin.ownerId).length;
+    let realmCaravans = 0;
+    for (const c of this.caravans) {
+      if (c.ownerId === origin.ownerId) realmCaravans++;
+    }
     if (realmCaravans >= 6) return;
 
     const originRealm = this.getRealm(origin.ownerId);
-    const candidates = this.structures.filter((s) => {
-      if (s.id === origin.id) return false;
-      if (s.type !== 'TOWN' && s.type !== 'CAPITAL') return false;
+    const resScale = Math.sqrt(this.totalCells / 25000);
+    const minDist = 5 * resScale;
+    const maxDist = 65 * resScale;
+
+    const scored: Array<{ s: Structure; pairCacheKey: number; score: number }> = [];
+    for (const s of this.structures) {
+      if (s.id === origin.id) continue;
+      if (s.type !== 'TOWN' && s.type !== 'CAPITAL') continue;
       const sameOwner = s.ownerId === origin.ownerId;
       const allied = !sameOwner && this.canTradeWith(origin.ownerId, s.ownerId);
-      if (!sameOwner && !allied) return false;
+      if (!sameOwner && !allied) continue;
       const dist = Math.hypot(s.x - origin.x, s.y - origin.y);
-      return dist >= 5 && dist <= 65;
-    });
+      if (dist < minDist || dist > maxDist) continue;
+      const pairCacheKey =
+        origin.id < s.id ? origin.id * 1048576 + s.id : s.id * 1048576 + origin.id;
+      if (this.unreachableCaravanPairs.has(pairCacheKey)) continue;
+      scored.push({ s, pairCacheKey, score: dist + (sameOwner ? 0 : -16) });
+    }
 
-    if (candidates.length === 0) return;
+    if (scored.length === 0) return;
+    scored.sort((a, b) => a.score - b.score);
 
-    candidates.sort((a, b) => {
-      const aAllied = a.ownerId !== origin.ownerId ? -16 : 0;
-      const bAllied = b.ownerId !== origin.ownerId ? -16 : 0;
-      const da = Math.hypot(a.x - origin.x, a.y - origin.y) + aAllied;
-      const db = Math.hypot(b.x - origin.x, b.y - origin.y) + bAllied;
-      return da - db;
-    });
-
-    const dest = candidates[0];
-    const path = this.findLandPath(origin.idx, dest.idx, origin.ownerId, dest.ownerId);
-    if (!path || path.length < 4) return;
+    let dest: Structure | null = null;
+    let path: number[] | null = null;
+    const attempts = Math.min(4, scored.length);
+    for (let i = 0; i < attempts; i++) {
+      const cand = scored[i];
+      const p = this.findLandPath(origin.idx, cand.s.idx, origin.ownerId, cand.s.ownerId);
+      if (p && p.length >= 4) {
+        dest = cand.s;
+        path = p;
+        break;
+      }
+      this.unreachableCaravanPairs.add(cand.pairCacheKey);
+    }
+    if (!dest || !path) return;
 
     const season = this.getCalendarInfo().config;
     const isAlliedTrade = dest.ownerId !== origin.ownerId;
@@ -5492,32 +6332,33 @@ export class GameEngine {
   }
 
   private trySpawnSeaConvoy(origin: Structure): void {
-    const active = this.seaConvoys.filter((c) => c.ownerId === origin.ownerId).length;
+    let active = 0;
+    for (const c of this.seaConvoys) {
+      if (c.ownerId === origin.ownerId) active++;
+    }
     if (active >= 4) return;
 
     const originRealm = this.getRealm(origin.ownerId);
-    const candidates = this.structures.filter((s) => {
-      if (s.id === origin.id || s.type !== 'PORT') return false;
+    const resScale = Math.sqrt(this.totalCells / 25000);
+    const minDist = 8 * resScale;
+    const maxDist = 135 * resScale;
+
+    const scored: Array<{ s: Structure; dist: number; score: number }> = [];
+    for (const s of this.structures) {
+      if (s.id === origin.id || s.type !== 'PORT') continue;
       const sameOwner = s.ownerId === origin.ownerId;
       const allied = !sameOwner && this.canTradeWith(origin.ownerId, s.ownerId);
-      if (!sameOwner && !allied) return false;
+      if (!sameOwner && !allied) continue;
       const dist = Math.hypot(s.x - origin.x, s.y - origin.y);
-      return dist >= 8 && dist <= 135;
-    });
-    if (candidates.length === 0) return;
+      if (dist < minDist || dist > maxDist) continue;
+      scored.push({ s, dist, score: dist + (sameOwner ? 0 : -22) });
+    }
+    if (scored.length === 0) return;
 
-    candidates.sort((a, b) => {
-      const aAllied = a.ownerId !== origin.ownerId ? -22 : 0;
-      const bAllied = b.ownerId !== origin.ownerId ? -22 : 0;
-      return (
-        Math.hypot(a.x - origin.x, a.y - origin.y) +
-        aAllied -
-        (Math.hypot(b.x - origin.x, b.y - origin.y) + bAllied)
-      );
-    });
+    scored.sort((a, b) => a.score - b.score);
 
-    const dest = candidates[0];
-    const dist = Math.hypot(dest.x - origin.x, dest.y - origin.y);
+    const dest = scored[0].s;
+    const dist = scored[0].dist;
     const season = this.getCalendarInfo().config;
     const isAlliedTrade = dest.ownerId !== origin.ownerId;
     const techTradeBoost = originRealm && this.hasTech(originRealm, 'cartography_carracks') ? 1.35 : 1.0;
@@ -5574,8 +6415,9 @@ export class GameEngine {
 
     let explored = 0;
     let found = false;
+    const maxExplored = Math.round(4200 * Math.sqrt(this.totalCells / 25000));
 
-    while (head < tail && explored < 4200) {
+    while (head < tail && explored < maxExplored) {
       const curr = this.caravanPathQueue[head++];
       explored++;
       if (curr === goalIdx) {
@@ -5815,7 +6657,8 @@ export class GameEngine {
 
     const defender =
       defenderId > 0 && defenderId !== owner.id ? this.getRealm(defenderId) : undefined;
-    const defInfo = this.getCellDefenseMultiplier(targetIdx, defenderId);
+    const season = this.getCalendarInfo().config;
+    const affectedDefenders = new Set<number>();
     let remaining = f.troops;
     let landedTiles = 0;
 
@@ -5831,11 +6674,13 @@ export class GameEngine {
         if (prev === owner.id) continue;
         if (prev > 0 && !this.areAtWar(owner.id, prev)) continue;
 
+        const defInfo = this.getCellDefenseMultiplier(idx, prev, season);
         const tileCost = (prev === 0 ? 11 : 22) * defInfo.total;
         if (remaining < tileCost) continue;
         remaining -= tileCost;
 
         if (prev > 0) {
+          affectedDefenders.add(prev);
           const prevRealm = this.getRealm(prev);
           if (prevRealm) {
             prevRealm.tileCount = Math.max(0, prevRealm.tileCount - 1);
@@ -5853,11 +6698,16 @@ export class GameEngine {
 
     if (landedTiles > 0) {
       this.territoryDirty = true;
+      this.unreachableCaravanPairs.clear();
+      this.spatialCache.invalidate();
       this.recomputeRealmCap(owner);
-      if (defender) {
-        this.recomputeRealmCap(defender);
-        if (defender.tileCount <= 0 && defender.alive) {
-          this.handleRealmEliminated(defender, owner, isDemo);
+      for (const defId of affectedDefenders) {
+        const defRealm = this.getRealm(defId);
+        if (defRealm) {
+          this.recomputeRealmCap(defRealm);
+          if (defRealm.tileCount <= 0 && defRealm.alive) {
+            this.handleRealmEliminated(defRealm, owner, isDemo);
+          }
         }
       }
       if (remaining > 20) {
@@ -5888,6 +6738,8 @@ export class GameEngine {
           audioEngine.playBetrayalHorn();
         }
       }
+    } else if (owner.alive && remaining > 0) {
+      owner.troops = Math.min(owner.maxTroops, owner.troops + Math.round(remaining * 0.6));
     }
   }
 
@@ -5930,9 +6782,12 @@ export class GameEngine {
           pair.truceReason = 'PACT_ENDED';
           if (involvesPlayer) {
             this.playerReputation = Math.min(100, this.playerReputation + 6);
+            this.diplomaticDispatchQueue = this.diplomaticDispatchQueue.filter(
+              (d) => !(d.kind === 'PACT_RENEW' && d.sourceRealmId === otherId)
+            );
           }
           this.pacts.splice(i, 1);
-          this.territoryDirty = true;
+          this.diplomacyBordersDirty = true;
           if (ra && rb) {
             this.recordDiplomacyEvent(
               'PACT',
@@ -5950,8 +6805,13 @@ export class GameEngine {
           pair.state = 'TRUCE';
           pair.truceRemainingSec = PACT_END_GRACE_SEC;
           pair.truceReason = 'PACT_ENDED';
+          if (involvesPlayer) {
+            this.diplomaticDispatchQueue = this.diplomaticDispatchQueue.filter(
+              (d) => !(d.kind === 'PACT_RENEW' && d.sourceRealmId === otherId)
+            );
+          }
           this.pacts.splice(i, 1);
-          this.territoryDirty = true;
+          this.diplomacyBordersDirty = true;
           if (ra && rb) {
             this.recordDiplomacyEvent(
               'PACT',
@@ -5969,7 +6829,11 @@ export class GameEngine {
     }
   }
 
-  private getCachedSpatialData(): WorldSpatialCacheData {
+  public getCachedSpatialData(): WorldSpatialCacheData {
+    if (!this.territoryDirty && this.spatialCache.isFresh(this.elapsedSec, 0.35)) {
+      const cached = this.spatialCache.getCached();
+      if (cached) return cached;
+    }
     const realmSnapshots: AiRealmSnapshot[] = this.realms.map((r) => ({
       id: r.id,
       name: r.name,
@@ -5988,7 +6852,7 @@ export class GameEngine {
       caravanIncomePerMin: r.caravanIncomePerMin,
       seaTradeIncomePerMin: r.seaTradeIncomePerMin,
       stability: r.stability,
-      recentConqueredTiles: 0,
+      recentConqueredTiles: this.recentConqueredTiles.get(r.id) ?? 0,
     }));
     return this.spatialCache.getOrRebuild({
       elapsedSec: this.elapsedSec,
@@ -5997,6 +6861,7 @@ export class GameEngine {
       totalLandTiles: this.map.totalLandTiles,
       owner: this.owner,
       terrain: this.map.terrain,
+      isCoast: this.map.isCoast,
       fortOwnerMask: this.fortOwnerMask,
       realms: realmSnapshots,
     });
@@ -6005,7 +6870,7 @@ export class GameEngine {
   private buildAiSnapshot(isDemo: boolean): AiWorldSnapshot {
     const era = this.getGrowthEraInfo(isDemo);
     const inGracePeriod =
-      !isDemo && (this.isTutorialMode || this.elapsedSec < this.diffConfig.earlyGraceSec);
+      !isDemo && (this.isTutorialMode || this.stageElapsedSec < this.diffConfig.earlyGraceSec);
     const realmSnapshots: AiRealmSnapshot[] = [];
     const realmsById = new Map<number, AiRealmSnapshot>();
     for (const r of this.realms) {
@@ -6040,6 +6905,7 @@ export class GameEngine {
       totalLandTiles: this.map.totalLandTiles,
       owner: this.owner,
       terrain: this.map.terrain,
+      isCoast: this.map.isCoast,
       fortOwnerMask: this.fortOwnerMask,
       realms: realmSnapshots,
     });
@@ -6164,7 +7030,8 @@ export class GameEngine {
         const other = this.getRealm(action.targetRealmId);
         if (!other || !other.alive || other.isPlayer) break;
         if (this.getPactBetween(realm.id, other.id) || this.getAllianceBetween(realm.id, other.id)) break;
-        if (this.areAtWar(realm.id, other.id)) break;
+        const pairState = this.getPairState(realm.id, other.id).state;
+        if (pairState === 'WAR' || pairState === 'DECLARED') break;
         const countA = this.pacts.filter((p) => p.realmA === realm.id || p.realmB === realm.id).length;
         const countB = this.pacts.filter((p) => p.realmA === other.id || p.realmB === other.id).length;
         if (countA >= MAX_PLAYER_PACTS || countB >= MAX_PLAYER_PACTS) break;
@@ -6180,13 +7047,16 @@ export class GameEngine {
         );
         if (acc.ok) {
           this.createPact(realm.id, other.id, isDemo);
-          this.territoryDirty = true;
+          this.diplomacyBordersDirty = true;
         }
         break;
       }
       case 'PROPOSE_ALLIANCE': {
         const other = this.getRealm(action.targetRealmId);
         if (!other || !other.alive || other.isPlayer) break;
+        if (this.getAllianceBetween(realm.id, other.id)) break;
+        const pairState = this.getPairState(realm.id, other.id).state;
+        if (pairState === 'WAR' || pairState === 'DECLARED') break;
         const rSnap = snapshot.realmsById.get(realm.id);
         const oSnap = snapshot.realmsById.get(other.id);
         if (!rSnap || !oSnap) break;
@@ -6358,30 +7228,34 @@ export class GameEngine {
   }
 
   private recomputeCentroids(): void {
-    const sumX = new Float64Array(32);
-    const sumY = new Float64Array(32);
-    const count = new Int32Array(32);
+    this.centroidSumX.fill(0);
+    this.centroidSumY.fill(0);
+    this.centroidCount.fill(0);
 
     for (let y = 0; y < this.gridH; y++) {
       const row = y * this.gridW;
       for (let x = 0; x < this.gridW; x++) {
         const o = this.owner[row + x];
-        if (o > 0 && o < 32) {
-          sumX[o] += x;
-          sumY[o] += y;
-          count[o]++;
+        if (o > 0 && o < 256) {
+          this.centroidSumX[o] += x;
+          this.centroidSumY[o] += y;
+          this.centroidCount[o]++;
         }
       }
     }
 
     for (const r of this.realms) {
-      if (r.id < 32 && count[r.id] > 0) {
-        r.tileCount = count[r.id];
-        r.centroidX = sumX[r.id] / count[r.id];
-        r.centroidY = sumY[r.id] / count[r.id];
+      if (r.id < 256 && this.centroidCount[r.id] > 0) {
+        r.tileCount = this.centroidCount[r.id];
+        r.centroidX = this.centroidSumX[r.id] / r.tileCount;
+        r.centroidY = this.centroidSumY[r.id] / r.tileCount;
       } else {
         r.tileCount = 0;
-        r.alive = false;
+        if (!r.isPlayer && r.alive) {
+          this.handleRealmEliminated(r, this.getPlayer() ?? r, this.phase === 'TITLE_MENU');
+        } else {
+          r.alive = false;
+        }
       }
     }
   }
@@ -6477,31 +7351,43 @@ export class GameEngine {
     const growthEra = this.getGrowthEraInfo(this.phase === 'TITLE_MENU');
 
     let playerSnap: HudSnapshot['player'] = null;
+    let playerEcon: ReturnType<GameEngine['computeRealmEconomyBreakdown']> | undefined;
     if (player) {
-      const growth = this.computeGrowthRate(player, false);
-      const econ = this.computeRealmEconomyBreakdown(player);
-      const townCount = this.structures.filter(
-        (s) => s.ownerId === player.id && (s.type === 'TOWN' || s.type === 'CAPITAL')
-      ).length;
-      const fortCount = this.structures.filter(
-        (s) => s.ownerId === player.id && s.type === 'FORT'
-      ).length;
-      const portCount = this.structures.filter(
-        (s) => s.ownerId === player.id && s.type === 'PORT'
-      ).length;
-      const playerGarrisons = this.structures.filter(
-        (s) => s.ownerId === player.id && s.type === 'GARRISON'
-      );
-      const playerRegs = this.regiments.filter((r) => r.ownerId === player.id);
-      const outpostCount = this.structures.filter(
-        (s) => s.ownerId === player.id && s.type === 'OUTPOST'
-      ).length;
-      const corridorCount = this.corridors.filter((c) => c.ownerId === player.id).length;
-      const stationedTotal = Math.floor(
-        playerGarrisons.reduce((sum, g) => sum + g.stationedTroops, 0)
-      );
-      const fieldedTroops = Math.floor(playerRegs.reduce((sum, r) => sum + r.troops, 0));
-      const cutOffRegiments = playerRegs.filter((r) => r.supply === 'CUT_OFF').length;
+      const season = this.getCalendarInfo().config;
+      const growth = this.computeGrowthRate(player, false, growthEra, season);
+      const econ = this.computeRealmEconomyBreakdown(player, season);
+      playerEcon = econ;
+      let townCount = 0;
+      let fortCount = 0;
+      let portCount = 0;
+      let outpostCount = 0;
+      const playerGarrisons: Structure[] = [];
+      let stationedSum = 0;
+      for (const s of this.structures) {
+        if (s.ownerId !== player.id) continue;
+        if (s.type === 'TOWN' || s.type === 'CAPITAL') townCount++;
+        else if (s.type === 'FORT') fortCount++;
+        else if (s.type === 'PORT') portCount++;
+        else if (s.type === 'GARRISON') {
+          playerGarrisons.push(s);
+          stationedSum += s.stationedTroops;
+        } else if (s.type === 'OUTPOST') outpostCount++;
+      }
+      const playerRegs: Regiment[] = [];
+      let fieldedSum = 0;
+      let cutOffRegiments = 0;
+      for (const r of this.regiments) {
+        if (r.ownerId !== player.id) continue;
+        playerRegs.push(r);
+        fieldedSum += r.troops;
+        if (r.supply === 'CUT_OFF') cutOffRegiments++;
+      }
+      let corridorCount = 0;
+      for (const c of this.corridors) {
+        if (c.ownerId === player.id) corridorCount++;
+      }
+      const stationedTotal = Math.floor(stationedSum);
+      const fieldedTroops = Math.floor(fieldedSum);
 
       playerSnap = {
         id: player.id,
@@ -6550,9 +7436,23 @@ export class GameEngine {
     }
 
     const cal = this.getCalendarInfo();
-    const legacyPaths = player ? this.computeLegacyPaths(player) : [];
+    const legacyPaths = player ? this.computeLegacyPaths(player, playerEcon) : [];
     const completedLegacyCount = legacyPaths.filter((l) => l.completed).length;
     const diplomacy = player ? this.buildDiplomaticLedger(player, totalLand) : [];
+    const effectiveCosts: HudSnapshot['effectiveCosts'] = {
+      TOWN: player ? this.getEffectiveStructureCost(player, 'TOWN') : STRUCTURE_COSTS.TOWN,
+      FORT: player ? this.getEffectiveStructureCost(player, 'FORT') : STRUCTURE_COSTS.FORT,
+      PORT: player ? this.getEffectiveStructureCost(player, 'PORT') : STRUCTURE_COSTS.PORT,
+      FLEET: STRUCTURE_COSTS.FLEET,
+      GARRISON: player ? this.getEffectiveStructureCost(player, 'GARRISON') : STRUCTURE_COSTS.GARRISON,
+      OUTPOST: player ? this.getEffectiveStructureCost(player, 'OUTPOST') : STRUCTURE_COSTS.OUTPOST,
+    };
+    const godModeFlags: HudSnapshot['godModeFlags'] = {
+      infiniteGold: this.godMode.infiniteGold,
+      infiniteTroops: this.godMode.infiniteTroops,
+      instantCooldowns: this.godMode.instantCooldowns,
+      forceAcceptPacts: this.godMode.forceAcceptPacts,
+    };
 
     const playerPacts = this.pacts
       .filter((p) => p.realmA === 1 || p.realmB === 1)
@@ -6792,6 +7692,8 @@ export class GameEngine {
       milestones: { ...this.milestones },
       recentAlert: this.recentAlert,
       aliveRealmsCount: aliveRealms.length,
+      godModeFlags,
+      effectiveCosts,
     };
   }
 
@@ -6902,7 +7804,12 @@ export class GameEngine {
 
       if (changed > 0) {
         this.territoryDirty = true;
-        this.recomputeFortAura();
+        this.fortAuraDirty = true;
+        this.spatialCache.invalidate();
+        this.unreachableCaravanPairs.clear();
+        if (!isDragStroke) {
+          this.recomputeFortAura();
+        }
         for (const rid of touchedRealms) {
           const rm = this.getRealm(rid);
           if (rm) {
@@ -6912,8 +7819,8 @@ export class GameEngine {
             }
           }
         }
-        this.recomputeCentroids();
         if (!isDragStroke) {
+          this.recomputeCentroids();
           this.spawnParticles(gx, gy, targetRealm ? targetRealm.color.border : '#94A3B8', 12);
           audioEngine.playCaptureTick();
         }
@@ -6927,10 +7834,11 @@ export class GameEngine {
       const blastSq = blastR * blastR;
       const touched = new Set<number>();
 
-      // Destroy enemy regiments inside blast
+      // Destroy non-player regiments inside blast
       let killedRegs = 0;
       for (let i = this.regiments.length - 1; i >= 0; i--) {
         const reg = this.regiments[i];
+        if (reg.ownerId === 1) continue;
         if (Math.hypot(reg.x - gx, reg.y - gy) <= blastR + 2) {
           this.selectedRegimentIds = this.selectedRegimentIds.filter((id) => id !== reg.id);
           if (this.selectedRegimentId === reg.id) {
@@ -6945,9 +7853,10 @@ export class GameEngine {
         }
       }
 
-      // Destroy structures inside blast
+      // Destroy non-player, non-capital structures inside blast
       for (let i = this.structures.length - 1; i >= 0; i--) {
         const s = this.structures[i];
+        if (s.ownerId === 1) continue;
         if (Math.hypot(s.x - gx, s.y - gy) <= blastR && s.type !== 'CAPITAL') {
           this.structures.splice(i, 1);
         }
@@ -7049,6 +7958,7 @@ export class GameEngine {
       const realm = this.getRealm(this.godMode.brushRealmId);
       if (!realm || !realm.alive) return false;
 
+      const touchedDefenders = new Set<number>();
       // Claim a small 3-tile plinth for the citadel if not owned
       for (let dy = -2; dy <= 2; dy++) {
         for (let dx = -2; dx <= 2; dx++) {
@@ -7062,10 +7972,14 @@ export class GameEngine {
           if (prev !== realm.id) {
             if (prev > 0) {
               const pr = this.getRealm(prev);
-              if (pr) pr.tileCount = Math.max(0, pr.tileCount - 1);
+              if (pr) {
+                pr.tileCount = Math.max(0, pr.tileCount - 1);
+                touchedDefenders.add(pr.id);
+              }
             }
             this.owner[cIdx] = realm.id;
             realm.tileCount++;
+            this.handleTileStructureCapture(cIdx, realm, false);
           }
         }
       }
@@ -7077,8 +7991,19 @@ export class GameEngine {
         this.addStructure('GARRISON', realm.id, gx2, gy, 1800);
       }
       this.territoryDirty = true;
+      this.spatialCache.invalidate();
       this.recomputeFortAura();
       this.recomputeRealmCap(realm);
+      for (const did of touchedDefenders) {
+        const defR = this.getRealm(did);
+        if (defR) {
+          this.recomputeRealmCap(defR);
+          if (defR.tileCount <= 0 && defR.alive) {
+            this.handleRealmEliminated(defR, realm, false);
+          }
+        }
+      }
+      this.recomputeCentroids();
       this.spawnParticles(gx, gy, '#60A5FA', 20);
       this.addCallout(gx, gy - 2, 'CITADEL CONJURED', '#93C5FD');
       audioEngine.playBuildStructure('FORT');
@@ -7127,18 +8052,7 @@ export class GameEngine {
     }
     target.tileCount = 0;
     target.troops = 0;
-    target.alive = false;
-    this.structures = this.structures.filter((s) => s.ownerId !== target.id);
-    this.regiments = this.regiments.filter((r) => r.ownerId !== target.id);
-    this.offensives = this.offensives.filter(
-      (o) => o.attackerId !== target.id && o.targetOwnerId !== target.id
-    );
-    this.pacts = this.pacts.filter((p) => p.realmA !== target.id && p.realmB !== target.id);
-    this.alliances = this.alliances.filter((a) => a.realmA !== target.id && a.realmB !== target.id);
-    for (const [k, pair] of this.diplomaticPairs) {
-      if (pair.realmA === target.id || pair.realmB === target.id) this.diplomaticPairs.delete(k);
-    }
-    this.territoryDirty = true;
+    this.handleRealmEliminated(target, this.getPlayer() ?? target, false);
     this.recomputeFortAura();
     this.recomputeCentroids();
     this.syncRealmLegacyFields();
@@ -7183,7 +8097,7 @@ export class GameEngine {
         pair.truceReason = null;
       }
     }
-    this.territoryDirty = true;
+    this.diplomacyBordersDirty = true;
     this.setAlert('All diplomatic pacts & alliances across the atlas have been dissolved.', 'crimson');
     audioEngine.playBetrayalHorn();
   }
@@ -7214,7 +8128,7 @@ export class GameEngine {
         }
       }
     }
-    this.territoryDirty = true;
+    this.diplomacyBordersDirty = true;
     this.setAlert('Pax Imperialis declared — all realms bound in truce with your Crown.', 'emerald');
     audioEngine.playPactSigned();
   }
@@ -7222,7 +8136,7 @@ export class GameEngine {
   public godTriggerTotalWar(): void {
     this.pacts = [];
     this.alliances = [];
-    this.territoryDirty = true;
+    this.diplomacyBordersDirty = true;
     const alive = this.realms.filter((r) => r.alive);
     for (const r of alive) {
       if (r.isPlayer) continue;
@@ -7377,6 +8291,8 @@ export class GameEngine {
 
   public canTradeWith(realmA: number, realmB: number): boolean {
     if (realmA === realmB) return true;
+    const alliance = this.getAllianceBetween(realmA, realmB);
+    if (alliance && alliance.status === 'ACTIVE') return true;
     const pact = this.getPactBetween(realmA, realmB);
     if (pact && pact.status === 'ACTIVE') return true;
     if (realmA === 1 || realmB === 1) {
@@ -7628,44 +8544,53 @@ export class GameEngine {
       if (this.grudges[i].remainingSec <= 0) this.grudges.splice(i, 1);
     }
 
-    // Drift N×N relations gently toward personality equilibrium + diplomatic modifiers
-    for (const r of this.realms) {
-      if (!r.alive || r.isPlayer) continue;
-      const baseEq = PERSONALITY_EQUILIBRIUM[r.personality];
-      for (const other of this.realms) {
-        if (!other.alive || other.id === r.id) continue;
-        let targetRel = baseEq;
-        if (this.getPactBetween(r.id, other.id)) targetRel += 38;
-        if (this.hasMilitaryAlliance(r.id, other.id)) targetRel += 48;
-        if (other.isPlayer) {
-          if (r.tradeCharterSec > 0) targetRel += 18;
-          if (r.culturalExchangeSec > 0) targetRel += 16;
-          targetRel += Math.max(-18, Math.min(18, this.playerReputation * 0.25));
-        }
-        if (this.getClaimSec(other.id, r.id) > 0) targetRel -= 35;
-        if (this.areAtWar(r.id, other.id)) targetRel -= 45;
+    // Drift N×N relations gently toward personality equilibrium + diplomatic modifiers (throttled to 4Hz)
+    this.relationDriftAccum += dt;
+    if (this.relationDriftAccum >= 0.25) {
+      const rdt = this.relationDriftAccum;
+      this.relationDriftAccum = 0;
+      for (const r of this.realms) {
+        if (!r.alive || r.isPlayer) continue;
+        const baseEq = PERSONALITY_EQUILIBRIUM[r.personality];
+        for (const other of this.realms) {
+          if (!other.alive || other.id === r.id) continue;
+          let targetRel = baseEq;
+          if (this.getPactBetween(r.id, other.id)) targetRel += 38;
+          if (this.hasMilitaryAlliance(r.id, other.id)) targetRel += 48;
+          if (other.isPlayer) {
+            if (r.tradeCharterSec > 0) targetRel += 18;
+            if (r.culturalExchangeSec > 0) targetRel += 16;
+            targetRel += Math.max(-18, Math.min(18, this.playerReputation * 0.25));
+          }
+          if (this.getClaimSec(other.id, r.id) > 0) targetRel -= 35;
+          if (this.areAtWar(r.id, other.id)) targetRel -= 45;
 
-        const cur = this.getRelation(r.id, other.id);
-        const diff = targetRel - cur;
-        this.setRelation(r.id, other.id, cur + diff * 0.012 * dt);
+          const cur = this.getRelation(r.id, other.id);
+          const diff = targetRel - cur;
+          this.setRelation(r.id, other.id, cur + diff * 0.012 * rdt);
+        }
       }
+      this.syncRealmLegacyFields();
     }
-    this.syncRealmLegacyFields();
 
     // Track Legacy Path completions & unlock permanent Golden Age bonuses for the player
     if (!isDemo && player && player.alive) {
-      const statuses = this.computeLegacyPaths(player);
-      for (const st of statuses) {
-        if (st.completed && !this.completedLegacies.has(st.id)) {
-          this.completedLegacies.add(st.id);
-          this.setAlert(`Legacy Path Completed: ${st.title} — Permanent Bonus: ${st.bonusLabel}`, 'gold');
-          this.addCallout(
-            player.centroidX,
-            Math.max(4, player.centroidY - 5),
-            `LEGACY: ${st.title.toUpperCase()}`,
-            st.accent
-          );
-          audioEngine.playPactSigned();
+      this.legacyCheckAccum += dt;
+      if (this.legacyCheckAccum >= 0.25) {
+        this.legacyCheckAccum = 0;
+        const statuses = this.computeLegacyPaths(player);
+        for (const st of statuses) {
+          if (st.completed && !this.completedLegacies.has(st.id)) {
+            this.completedLegacies.add(st.id);
+            this.setAlert(`Legacy Path Completed: ${st.title} — Permanent Bonus: ${st.bonusLabel}`, 'gold');
+            this.addCallout(
+              player.centroidX,
+              Math.max(4, player.centroidY - 5),
+              `LEGACY: ${st.title.toUpperCase()}`,
+              st.accent
+            );
+            audioEngine.playPactSigned();
+          }
         }
       }
 
@@ -7698,14 +8623,18 @@ export class GameEngine {
     audioEngine.playUiClick();
   }
 
-  public computeLegacyPaths(player: Realm): LegacyPathStatus[] {
+  public computeLegacyPaths(
+    player: Realm,
+    preEcon?: ReturnType<GameEngine['computeRealmEconomyBreakdown']>
+  ): LegacyPathStatus[] {
     const totalLand = Math.max(1, this.map.totalLandTiles);
     const landPct = (player.tileCount / totalLand) * 100;
     const regCount = this.regiments.filter((r) => r.ownerId === player.id).length;
-    const econ = this.computeRealmEconomyBreakdown(player);
+    const econ = preEcon ?? this.computeRealmEconomyBreakdown(player);
     const specializedTowns = econ.marketCount + econ.granaryCount + econ.mintCount;
     const hasDiplomaticPartner =
       this.pacts.some((p) => (p.realmA === player.id || p.realmB === player.id) && p.status === 'ACTIVE') ||
+      this.alliances.some((a) => (a.realmA === player.id || a.realmB === player.id) && a.status === 'ACTIVE') ||
       this.realms.some((r) => r.alive && !r.isPlayer && r.tradeCharterSec > 0);
 
     const milProgress = this.completedLegacies.has('MILITARY')
@@ -7790,6 +8719,13 @@ export class GameEngine {
     const playerNeighbors = spatial.neighborsByRealm.get(player.id);
     const entries: DiplomaticLedgerEntry[] = [];
     const playerCoalition = this.coalitions.find((c) => c.memberRealmIds.includes(player.id));
+    const activeWarEnemyIds: number[] = [];
+    for (const dp of this.diplomaticPairs.values()) {
+      if (dp.state !== 'WAR') continue;
+      if (dp.realmA === player.id) activeWarEnemyIds.push(dp.realmB);
+      else if (dp.realmB === player.id) activeWarEnemyIds.push(dp.realmA);
+    }
+
     for (const r of this.realms) {
       if (!r.alive || r.isPlayer) continue;
       const pact = this.getPactBetween(player.id, r.id);
@@ -7798,6 +8734,19 @@ export class GameEngine {
       const bordersPlayer = Boolean(playerNeighbors?.has(r.id));
       const rel = Math.round(this.getRelation(r.id, player.id));
       const warExh = pair.realmA === 1 ? pair.warExhaustionB : pair.warExhaustionA;
+      const callableWarEnemyIds: number[] = [];
+      if (alliance && alliance.status === 'ACTIVE') {
+        for (const enemyId of activeWarEnemyIds) {
+          if (enemyId === r.id) continue;
+          if (this.getPactBetween(r.id, enemyId) || this.getAllianceBetween(r.id, enemyId)) continue;
+          if (this.isSameCoalition(r.id, enemyId)) continue;
+          const ePair = this.diplomaticPairs.get(pairKey(r.id, enemyId));
+          if (ePair && (ePair.state === 'WAR' || ePair.state === 'DECLARED' || ePair.state === 'TRUCE')) {
+            continue;
+          }
+          callableWarEnemyIds.push(enemyId);
+        }
+      }
       entries.push({
         realmId: r.id,
         name: r.name,
@@ -7829,6 +8778,7 @@ export class GameEngine {
           (c) => c.targetRealmId === 1 && c.memberRealmIds.includes(r.id)
         ),
         inSameCoalition: Boolean(playerCoalition && playerCoalition.memberRealmIds.includes(r.id)),
+        callableWarEnemyIds,
         intentNote: this.getIntentNoteForPlayer(r.id),
         grudgeNote: this.getGrudgeNote(r.id, player.id),
       });
@@ -7948,6 +8898,11 @@ export class GameEngine {
     }
 
     if (action === 'CULTURAL_EXCHANGE') {
+      const pairState = this.getPairState(player.id, target.id).state;
+      if (pairState === 'WAR' || pairState === 'DECLARED') {
+        this.setAlert(`Cannot conduct Cultural Exchange with ${target.name} during wartime.`, 'crimson');
+        return false;
+      }
       if (!freeInf) player.influence -= cost;
       target.culturalExchangeSec = 140;
       this.adjustRelation(target.id, player.id, 22);
@@ -7957,6 +8912,11 @@ export class GameEngine {
     }
 
     if (action === 'TRADE_CHARTER') {
+      const pairState = this.getPairState(player.id, target.id).state;
+      if (pairState === 'WAR' || pairState === 'DECLARED') {
+        this.setAlert(`Cannot open a Trade Charter with ${target.name} during wartime.`, 'crimson');
+        return false;
+      }
       if (this.getRelation(target.id, player.id) < -35 && !this.godMode.forceAcceptPacts) {
         this.setAlert(`${target.name} is too hostile for a Trade Charter (need Relations ≥ -35).`, 'crimson');
         return false;
@@ -7970,13 +8930,28 @@ export class GameEngine {
     }
 
     if (action === 'FORMAL_PACT') {
-      if (this.areAtWar(player.id, target.id)) {
-        this.setAlert(`Currently at war with ${target.name} — Sue for Peace first.`, 'crimson');
+      const pairState = this.getPairState(player.id, target.id).state;
+      if (pairState === 'WAR' || pairState === 'DECLARED') {
+        this.setAlert(
+          pairState === 'WAR'
+            ? `Currently at war with ${target.name} — Sue for Peace first.`
+            : `Cannot sign a Pact while a war declaration is active with ${target.name}.`,
+          'crimson'
+        );
+        return false;
+      }
+      if (this.getAllianceBetween(player.id, target.id)) {
+        this.setAlert(`Already bound by a Military Alliance with ${target.name}.`, 'azure');
         return false;
       }
       const existing = this.getPactBetween(player.id, target.id);
-      if (existing && existing.status === 'ACTIVE') {
-        this.setAlert(`Already bound by an active Pact with ${target.name}.`, 'azure');
+      if (existing) {
+        this.setAlert(
+          existing.status === 'ACTIVE'
+            ? `Already bound by an active Pact with ${target.name}.`
+            : `Existing Pact with ${target.name} is currently breaking.`,
+          'azure'
+        );
         return false;
       }
       const playerPactCount = this.pacts.filter(
@@ -7993,7 +8968,7 @@ export class GameEngine {
       if (!freeInf) player.influence -= cost;
       this.createPact(player.id, target.id);
       this.milestones.checkedOddsOrPact = true;
-      this.territoryDirty = true;
+      this.diplomacyBordersDirty = true;
       this.setAlert(`Formal Non-Aggression Pact ratified with ${target.name}!`, 'emerald');
       audioEngine.playPactSigned();
       return true;
@@ -8002,10 +8977,21 @@ export class GameEngine {
     if (action === 'RENEW_PACT') {
       const existing = this.getPactBetween(player.id, target.id);
       if (!existing || existing.status !== 'ACTIVE') return false;
+      if (existing.remainingSec > PACT_EXPIRY_NOTICE_SEC) {
+        this.setAlert(
+          `Pact with ${target.name} can be renewed once within ${PACT_EXPIRY_NOTICE_SEC}s of expiry.`,
+          'gold'
+        );
+        return false;
+      }
       existing.remainingSec = PACT_DURATION_SEC;
       existing.expiryNoticed = false;
-      this.adjustRelation(target.id, player.id, 8);
-      this.setAlert(`Pact with ${target.name} renewed for 3 minutes!`, 'emerald');
+      this.diplomaticDispatchQueue = this.diplomaticDispatchQueue.filter(
+        (d) => !(d.kind === 'PACT_RENEW' && d.sourceRealmId === target.id)
+      );
+      this.adjustRelation(target.id, player.id, 10);
+      this.diplomacyBordersDirty = true;
+      this.setAlert(`Pact with ${target.name} renewed for 3 minutes (+10 Relations)!`, 'emerald');
       audioEngine.playPactSigned();
       return true;
     }
@@ -8085,8 +9071,9 @@ export class GameEngine {
     }
 
     if (action === 'FORM_ALLIANCE') {
-      if (this.areAtWar(player.id, target.id)) {
-        this.setAlert(`Cannot ally with ${target.name} while at war.`, 'crimson');
+      const pairState = this.getPairState(player.id, target.id).state;
+      if (pairState === 'WAR' || pairState === 'DECLARED') {
+        this.setAlert(`Cannot ally with ${target.name} while war or war countdown is active.`, 'crimson');
         return false;
       }
       const existing = this.getAllianceBetween(player.id, target.id);
@@ -8122,7 +9109,7 @@ export class GameEngine {
         caravanIncomePerMin: player.caravanIncomePerMin,
         seaTradeIncomePerMin: player.seaTradeIncomePerMin,
         stability: player.stability,
-        recentConqueredTiles: 0,
+        recentConqueredTiles: this.recentConqueredTiles.get(player.id) ?? 0,
       };
       const targetSnap: AiRealmSnapshot = {
         ...playerSnap,
@@ -8134,15 +9121,32 @@ export class GameEngine {
         troops: target.troops,
         maxTroops: target.maxTroops,
         tileCount: target.tileCount,
+        recentConqueredTiles: this.recentConqueredTiles.get(target.id) ?? 0,
       };
-      const threatPresent = this.coalitions.length > 0 || (this.getCachedSpatialData().threatScores.get(target.id) ?? 0) > 25;
+      const sharesCommonEnemy = this.realms.some(
+        (other) =>
+          other.alive &&
+          other.id !== player.id &&
+          other.id !== target.id &&
+          (this.areAtWar(player.id, other.id) ||
+            this.getPairState(player.id, other.id).state === 'DECLARED') &&
+          (this.areAtWar(target.id, other.id) ||
+            this.getPairState(target.id, other.id).state === 'DECLARED')
+      );
+      const threatPresent =
+        sharesCommonEnemy ||
+        this.coalitions.length > 0 ||
+        (this.getCachedSpatialData().threatScores.get(target.id) ?? 0) > 25;
       const acc = shouldAcceptAlliance(playerSnap, targetSnap, rel, threatPresent, this.godMode.forceAcceptPacts);
       if (!acc.ok) {
         this.setAlert(acc.reason ?? `${target.name} declined the Alliance.`, 'crimson');
         return false;
       }
-      if (!freeInf) player.influence -= cost;
-      return this.formAlliance(player.id, target.id);
+      const formed = this.formAlliance(player.id, target.id);
+      if (formed && !freeInf) {
+        player.influence -= cost;
+      }
+      return formed;
     }
 
     if (action === 'BREAK_ALLIANCE') {
@@ -8152,16 +9156,26 @@ export class GameEngine {
     }
 
     if (action === 'CALL_ALLY_OFFENSIVE') {
-      // Find first active enemy at war with player that ally isn't already fighting
+      // Find first eligible active enemy at war with player that ally can actually join against
       for (const pair of this.diplomaticPairs.values()) {
         if (pair.state !== 'WAR') continue;
         if (pair.realmA !== 1 && pair.realmB !== 1) continue;
         const enemyId = pair.realmA === 1 ? pair.realmB : pair.realmA;
-        if (!this.areAtWar(target.id, enemyId)) {
-          return this.callAllyToOffensiveWar(1, target.id, enemyId);
+        if (enemyId === target.id) continue;
+        if (this.getPactBetween(target.id, enemyId) || this.getAllianceBetween(target.id, enemyId)) continue;
+        if (this.isSameCoalition(target.id, enemyId)) continue;
+        const allyEnemyPair = this.diplomaticPairs.get(pairKey(target.id, enemyId));
+        if (
+          allyEnemyPair &&
+          (allyEnemyPair.state === 'WAR' ||
+            allyEnemyPair.state === 'DECLARED' ||
+            allyEnemyPair.state === 'TRUCE')
+        ) {
+          continue;
         }
+        return this.callAllyToOffensiveWar(1, target.id, enemyId);
       }
-      this.setAlert('No active war enemy to call your ally against.', 'gold');
+      this.setAlert('No eligible war enemy to call your ally against.', 'gold');
       return false;
     }
 
@@ -8173,6 +9187,14 @@ export class GameEngine {
     if (!this.activeEvent || !player || !player.alive) return false;
     const choice = this.activeEvent.choices.find((c) => c.id === choiceId);
     if (!choice) return false;
+
+    if (choice.goldDelta && choice.goldDelta < 0 && !this.godMode.infiniteGold) {
+      const needGold = -choice.goldDelta;
+      if (player.gold < needGold) {
+        this.setAlert(`Need ${needGold}g in treasury for "${choice.label}".`, 'crimson');
+        return false;
+      }
+    }
 
     if (choice.goldDelta) {
       player.gold = Math.max(0, player.gold + choice.goldDelta);
@@ -8245,14 +9267,17 @@ export class GameEngine {
     const carriedConquered = Array.from(new Set<MapId>([...this.conqueredTheaters, originId]));
     const carriedName = prevPlayer.name;
     const carriedReputation = this.playerReputation;
+    const carriedCompletedLegacies = new Set(this.completedLegacies);
 
     // Reset world cleanly onto the expanded theater (automatically adopts Stage III 280x175 or Stage IV 360x210!)
     this.resetWorld(targetMapId, this.difficultyId, false);
     this.playerReputation = carriedReputation;
+    this.completedLegacies = carriedCompletedLegacies;
     this.campaignStage = targetMeta.stage;
     this.originMapId = originId;
     this.conqueredTheaters = carriedConquered;
     this.elapsedSec = carriedElapsed;
+    this.stageElapsedSec = 0;
     this.lastSeasonIdx = this.getCalendarInfo().totalSeasonIdx;
     this.phase = 'PLAYING';
 
@@ -8440,8 +9465,17 @@ export class GameEngine {
         r.completedTechs = [TECH_TREE[0].id];
         r.completedCivics = [CIVIC_TREE[0].id];
       }
+      if (!r.activeTechId) r.activeTechId = this.getNextAvailableTech(r);
+      if (!r.activeCivicId) r.activeCivicId = this.getNextAvailableCivic(r);
     }
 
+    this.rebuildRealmIndex();
+    this.resourceNodeOwners.clear();
+    for (const node of this.map.resourceNodes) {
+      this.resourceNodeOwners.set(node.id, this.owner[node.y * this.gridW + node.x]);
+    }
+    this.diplomacyBordersDirty = true;
+    this.fortAuraDirty = true;
     this.territoryDirty = true;
     this.recomputeFortAura();
     this.recomputeCentroids();
@@ -8477,11 +9511,11 @@ export class GameEngine {
     ownerRle.push(curVal, runLen);
 
     const player = this.getPlayer();
+    const currentLandPct = player
+      ? (player.tileCount / Math.max(1, this.map.totalLandTiles)) * 100
+      : 0;
     if (player) {
-      player.peakLandPct = Math.max(
-        player.peakLandPct,
-        (player.tileCount / Math.max(1, this.map.totalLandTiles)) * 100
-      );
+      player.peakLandPct = Math.max(player.peakLandPct, currentLandPct);
     }
 
     return {
@@ -8495,6 +9529,7 @@ export class GameEngine {
       isTutorialMode: this.isTutorialMode,
       phase: this.phase === 'PAUSED' ? 'PLAYING' : this.phase,
       elapsedSec: this.elapsedSec,
+      stageElapsedSec: this.stageElapsedSec,
       simSpeed: this.simSpeed,
       campaignStage: this.campaignStage,
       originMapId: this.originMapId,
@@ -8508,7 +9543,10 @@ export class GameEngine {
       structures: JSON.parse(JSON.stringify(this.structures)) as Structure[],
       regiments: JSON.parse(JSON.stringify(this.regiments)) as Regiment[],
       corridors: JSON.parse(JSON.stringify(this.corridors)) as AssaultCorridor[],
-      offensives: JSON.parse(JSON.stringify(this.offensives)) as Offensive[],
+      offensives: this.offensives.map((o) => ({
+        ...o,
+        frontierCells: [],
+      })),
       pacts: JSON.parse(JSON.stringify(this.pacts)) as DiplomaticPact[],
       fleets: JSON.parse(JSON.stringify(this.fleets)) as Fleet[],
       activeEvent: this.activeEvent ? JSON.parse(JSON.stringify(this.activeEvent)) : null,
@@ -8531,13 +9569,36 @@ export class GameEngine {
       diplomaticDispatchQueue: JSON.parse(
         JSON.stringify(this.diplomaticDispatchQueue)
       ) as DiplomaticDispatch[],
+      recentConqueredTiles: Array.from(this.recentConqueredTiles.entries()),
+      coalitionCooldownUntil: Array.from(this.coalitionCooldownUntil.entries()),
+      currentLandPct,
     };
   }
 
   public importSaveData(rawSave: CampaignSaveData): boolean {
-    if (!rawSave || (rawSave.version !== 1 && rawSave.version !== 2) || !Array.isArray(rawSave.ownerRle)) {
+    if (
+      !rawSave ||
+      (rawSave.version !== 1 && rawSave.version !== 2) ||
+      !Array.isArray(rawSave.ownerRle) ||
+      rawSave.ownerRle.length === 0 ||
+      rawSave.ownerRle.length % 2 !== 0
+    ) {
       return false;
     }
+    const mapMeta = ALL_MAPS.find((m) => m.id === rawSave.mapId);
+    if (!mapMeta) return false;
+    if (rawSave.gridW !== mapMeta.gridW || rawSave.gridH !== mapMeta.gridH) return false;
+    if (!Array.isArray(rawSave.realms) || rawSave.realms.length === 0) return false;
+
+    const expectedCells = mapMeta.gridW * mapMeta.gridH;
+    let rleTotal = 0;
+    for (let i = 0; i < rawSave.ownerRle.length; i += 2) {
+      const len = rawSave.ownerRle[i + 1];
+      if (!Number.isFinite(len) || len <= 0) return false;
+      rleTotal += len;
+    }
+    if (rleTotal !== expectedCells) return false;
+
     const save = migrateSaveData(rawSave);
 
     this.resetWorld(save.mapId, save.difficultyId, save.isTutorialMode);
@@ -8555,6 +9616,7 @@ export class GameEngine {
 
     this.phase = save.phase === 'TITLE_MENU' ? 'PLAYING' : save.phase;
     this.elapsedSec = save.elapsedSec;
+    this.stageElapsedSec = save.stageElapsedSec ?? save.elapsedSec ?? 0;
     this.simSpeed = save.simSpeed || 1;
     this.campaignStage = save.campaignStage || 1;
     this.originMapId = save.originMapId ?? null;
@@ -8563,12 +9625,24 @@ export class GameEngine {
     this.regimentSeq = save.regimentSeq || 1;
 
     this.realms = JSON.parse(JSON.stringify(save.realms)) as Realm[];
-    this.structures = JSON.parse(JSON.stringify(save.structures)) as Structure[];
-    this.regiments = JSON.parse(JSON.stringify(save.regiments)) as Regiment[];
-    this.corridors = JSON.parse(JSON.stringify(save.corridors)) as AssaultCorridor[];
-    this.offensives = JSON.parse(JSON.stringify(save.offensives)) as Offensive[];
-    this.pacts = JSON.parse(JSON.stringify(save.pacts)) as DiplomaticPact[];
-    this.fleets = JSON.parse(JSON.stringify(save.fleets)) as Fleet[];
+    this.structures = Array.isArray(save.structures)
+      ? (JSON.parse(JSON.stringify(save.structures)) as Structure[])
+      : [];
+    this.regiments = Array.isArray(save.regiments)
+      ? (JSON.parse(JSON.stringify(save.regiments)) as Regiment[])
+      : [];
+    this.corridors = Array.isArray(save.corridors)
+      ? (JSON.parse(JSON.stringify(save.corridors)) as AssaultCorridor[])
+      : [];
+    this.offensives = Array.isArray(save.offensives)
+      ? (JSON.parse(JSON.stringify(save.offensives)) as Offensive[])
+      : [];
+    this.pacts = Array.isArray(save.pacts)
+      ? (JSON.parse(JSON.stringify(save.pacts)) as DiplomaticPact[])
+      : [];
+    this.fleets = Array.isArray(save.fleets)
+      ? (JSON.parse(JSON.stringify(save.fleets)) as Fleet[])
+      : [];
     this.activeEvent = save.activeEvent ? JSON.parse(JSON.stringify(save.activeEvent)) : null;
     this.victoryReason = save.victoryReason ?? null;
     this.lastSeasonIdx = save.lastSeasonIdx ?? this.getCalendarInfo().totalSeasonIdx;
@@ -8595,10 +9669,42 @@ export class GameEngine {
     this.diplomaticDispatchQueue = JSON.parse(
       JSON.stringify(save.diplomaticDispatchQueue ?? [])
     ) as DiplomaticDispatch[];
+    this.recentConqueredTiles = new Map(save.recentConqueredTiles ?? []);
+    this.coalitionCooldownUntil = new Map(save.coalitionCooldownUntil ?? []);
+
+    this.rebuildRealmIndex();
+    this.resourceNodeOwners.clear();
+    for (const node of this.map.resourceNodes) {
+      this.resourceNodeOwners.set(node.id, this.owner[node.y * this.gridW + node.x]);
+    }
+    let maxEntityId = this.nextId;
+    for (const s of this.structures) if (s.id >= maxEntityId) maxEntityId = s.id + 1;
+    for (const r of this.regiments) if (r.id >= maxEntityId) maxEntityId = r.id + 1;
+    for (const c of this.corridors) if (c.id >= maxEntityId) maxEntityId = c.id + 1;
+    for (const o of this.offensives) if (o.id >= maxEntityId) maxEntityId = o.id + 1;
+    for (const p of this.pacts) if (p.id >= maxEntityId) maxEntityId = p.id + 1;
+    for (const a of this.alliances) if (a.id >= maxEntityId) maxEntityId = a.id + 1;
+    for (const co of this.coalitions) if (co.id >= maxEntityId) maxEntityId = co.id + 1;
+    for (const f of this.fleets) if (f.id >= maxEntityId) maxEntityId = f.id + 1;
+    this.nextId = maxEntityId;
+    this.regimentSeq = Math.max(this.regimentSeq, this.regiments.length + 1);
+    for (const l of this.diplomacyLog) {
+      if (l.id >= this.diplomacyLogSeq) this.diplomacyLogSeq = l.id + 1;
+    }
+    for (const d of this.diplomaticDispatchQueue) {
+      if (d.uid >= this.diplomaticDispatchSeq) this.diplomaticDispatchSeq = d.uid + 1;
+    }
+    if (this.activeEvent && this.activeEvent.uid >= this.eventSeq) {
+      this.eventSeq = this.activeEvent.uid + 1;
+    }
+
     this.syncRealmLegacyFields();
 
     // Rebuild cached derived fields cleanly
     this.spatialCache.invalidate();
+    this.unreachableCaravanPairs.clear();
+    this.fortAuraDirty = true;
+    this.diplomacyBordersDirty = true;
     this.territoryDirty = true;
     this.recomputeFortAura();
     for (const r of this.realms) {

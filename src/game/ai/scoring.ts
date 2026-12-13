@@ -104,7 +104,11 @@ export function scoreAttackTarget(
   const pair = getSnapshotPairState(snapshot, attacker.id, target.id);
   if (!isAlreadyAtWar) {
     if (hasBlockingAgreement(snapshot, attacker.id, target.id)) return null;
-    if (pair && (pair.state === 'TRUCE' || pair.state === 'DECLARED')) return null;
+    if (pair) {
+      if (pair.state === 'TRUCE') return null;
+      // Allow counter-attacking an aggressor during their DECLARED countdown, but block duplicate self-declare
+      if (pair.state === 'DECLARED' && pair.declaredByRealmId === attacker.id) return null;
+    }
   }
 
   const weights = getPersonalityWeights(attacker.personality);
@@ -363,15 +367,16 @@ export function shouldJoinOffensiveWar(
   enemy: AiRealmSnapshot,
   forceAcceptPacts: boolean
 ): boolean {
-  if (forceAcceptPacts) return true;
-  if (!ally.alive || !enemy.alive) return false;
+  if (!ally.alive || !enemy.alive || ally.id === enemy.id) return false;
   if (enemy.isPlayer && snapshot.isTutorialMode) return false;
+  if (!ally.isPlayer && snapshot.isTutorialMode) return false;
   if (hasBlockingAgreement(snapshot, ally.id, enemy.id)) return false;
 
   const pair = getSnapshotPairState(snapshot, ally.id, enemy.id);
   if (pair && (pair.state === 'WAR' || pair.state === 'DECLARED' || pair.state === 'TRUCE')) {
-    return pair.state === 'WAR';
+    return false;
   }
+  if (forceAcceptPacts) return true;
 
   const weights = getPersonalityWeights(ally.personality);
   const relToEnemy = getSnapshotRelation(snapshot, ally.id, enemy.id);
@@ -474,23 +479,26 @@ export function scoreBuildSpot(
     }
   }
 
-  // TOWN / PORT / fallback sampling
+  // TOWN / PORT fast cached candidate sampling (avoids Stage III/IV full-grid dart misses)
   let bestSpot: { x: number; y: number } | null = null;
   let bestScore = -Infinity;
+  const cachedPool =
+    type === 'PORT'
+      ? snapshot.ownCoastCellsByRealm?.get(realm.id)
+      : type === 'TOWN'
+        ? snapshot.ownLandSampleByRealm?.get(realm.id)
+        : undefined;
+  const borders = snapshot.ownBorderCellsByRealm.get(realm.id) ?? [];
 
-  for (let attempt = 0; attempt < 95; attempt++) {
-    const x = 3 + rng.int(0, Math.max(1, gridW - 6));
-    const y = 3 + rng.int(0, Math.max(1, gridH - 6));
-    const idx = y * gridW + x;
-    if (owner[idx] !== realm.id || terrain[idx] === TerrainType.Ocean) continue;
-    if (type === 'PORT' && isCoast[idx] !== 1) continue;
-    if (isTooClose(x, y)) continue;
+  const evalSpot = (x: number, y: number, idx: number) => {
+    if (x < 2 || x >= gridW - 2 || y < 2 || y >= gridH - 2) return;
+    if (owner[idx] !== realm.id || terrain[idx] === TerrainType.Ocean) return;
+    if (type === 'PORT' && isCoast[idx] !== 1) return;
+    if (isTooClose(x, y)) return;
 
     let score = rng.next() * 5;
     if (type === 'TOWN') {
-      // Towns prefer interior away from immediate foreign borders and close to resource nodes
       let minForeignDist = 20;
-      const borders = snapshot.ownBorderCellsByRealm.get(realm.id) ?? [];
       for (let b = 0; b < Math.min(borders.length, 24); b++) {
         const bc = borders[b];
         if (bc.foreignOwnerId > 0) {
@@ -509,6 +517,23 @@ export function scoreBuildSpot(
     if (score > bestScore) {
       bestScore = score;
       bestSpot = { x, y };
+    }
+  };
+
+  if (cachedPool && cachedPool.length > 0) {
+    const sampleCount = Math.min(cachedPool.length, 48);
+    for (let i = 0; i < sampleCount; i++) {
+      const idx =
+        cachedPool.length <= sampleCount
+          ? cachedPool[i]
+          : cachedPool[rng.int(0, cachedPool.length)];
+      evalSpot(idx % gridW, (idx / gridW) | 0, idx);
+    }
+  } else {
+    for (let attempt = 0; attempt < 95; attempt++) {
+      const x = 3 + rng.int(0, Math.max(1, gridW - 6));
+      const y = 3 + rng.int(0, Math.max(1, gridH - 6));
+      evalSpot(x, y, y * gridW + x);
     }
   }
 

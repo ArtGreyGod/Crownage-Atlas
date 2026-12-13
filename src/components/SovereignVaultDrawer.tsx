@@ -59,7 +59,7 @@ const BRUSH_OPTIONS: Array<{
   { id: 'INSTANT_CITADEL', label: 'Conjure Citadel', desc: 'Raise a free Fort + 1,800-troop Garrison instantly.' },
 ];
 
-export const SovereignVaultDrawer: React.FC<SovereignVaultDrawerProps> = ({
+export const SovereignVaultDrawer: React.FC<SovereignVaultDrawerProps> = React.memo(({
   open,
   engine,
   simSpeed,
@@ -87,6 +87,9 @@ export const SovereignVaultDrawer: React.FC<SovereignVaultDrawerProps> = ({
   const aliveRealms = engine.realms
     .filter((r) => r.alive)
     .sort((a, b) => (a.isPlayer ? -1 : b.isPlayer ? 1 : b.tileCount - a.tileCount));
+  if (!aliveRealms.some((r) => r.id === gm.brushRealmId)) {
+    gm.brushRealmId = aliveRealms[0]?.id ?? 1;
+  }
   const metrics = engine.getDebugMetrics();
 
   const toggleFlag = (
@@ -903,4 +906,5 @@ export const SovereignVaultDrawer: React.FC<SovereignVaultDrawerProps> = ({
       </div>
     </aside>
   );
-};
+});
+SovereignVaultDrawer.displayName = 'SovereignVaultDrawer';

@@ -195,3 +195,9 @@ The four archetypes stay; there are no new ones. The tutorial keeps all-Diplomat
 - `src/data/simulationData.ts`: diplomacy costs (~500).
 - `src/components/StatecraftCouncil.tsx`, `TacticalHud.tsx`, `SovereignVaultDrawer.tsx`: diplomacy UI, pact status, dispatches.
 - `src/game/renderer.ts`: AI intents overlay (2560), pact borders (603).
+
+## 7. Bug-hunt fix pass (status as of 2026-12-13)
+- The audit's Critical and High bugs and the critical performance fixes (P1–P4) are in the working tree. These include the fort aura, the war-confirm modal and alerts moved to the top level of `App.tsx`, the map rasterizer and Caspian Sea fixes, alliance stability, Influence refunds, treaty/war mutual exclusion, cache and save fixes, and caching the static map layer. Most medium/low items are also done.
+- Regression tests: `src/game/ai/__tests__/regressions.test.ts`.
+- Verified: `bun run lint` passes, `bun run test` passes (26/26), `bun run build` passes. `bun run sim:ai` shows 0 unwarned attacks on the player in all 4 scenarios, and AI p95 is ≤ 0.26ms on `world_atlas`.
+- Not individually re-verified after the session break: the long tail of low-priority UI items from the audit (tutorial step counting, mobile drawer overlap, Codex copy counts). Check these in the browser.

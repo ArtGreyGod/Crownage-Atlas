@@ -52,7 +52,7 @@ export const HOW_TO_PLAY_RULES: RuleCard[] = [
     index: '04',
     title: 'Assault Corridors & Forward Garrisons',
     summary:
-      'Drag free Assault Corridors (3, up to 3 lanes) to channel border attacks along a tight axis with +18% offensive punch. Place Forward Garrisons (4, 80g + troops) to station entrenched local detachments (+35% def) that absorb enemy pushes and can Reinforce, Sortie [E], or Recall.',
+      'Drag free Assault Corridors (3, up to 4 lanes) to channel border attacks along a tight axis with +18% offensive punch. Place Forward Garrisons (4, 80g + troops) to station entrenched local detachments (+35% def) that absorb enemy pushes and can Reinforce, Sortie [E], or Recall.',
     keyFormula: 'Corridor: Free (+18% Punch) · Garrison: 80g + Troops (+35% Def, Radius 8)',
     proTip:
       'Combine an Assault Corridor with a Siege Corps Regiment and a forward Outpost to crack stubborn Border Forts on Highland Ridges.',
@@ -133,11 +133,11 @@ export const CROWNAGE_UPGRADES: UpgradeComparison[] = [
   {
     id: 'vector-real-maps',
     category: 'Quality of Life',
-    title: 'True Vector Cartography on 6 Real-World Theaters',
+    title: 'True Vector Cartography on 16 Real-World Theaters',
     crownageFriction:
       'Blocky pixel-raster maps blur when zoomed into tight straits and islands, reducing readability during precise coastal landings.',
     atlasSolution:
-      'Projects fast Natural Earth 1:50m real-world vector coastlines across 6 theaters (Iberian Strait, Japan, Korean Peninsula, Italian Peninsula, Great Britain, Aegean Basin) scaled for 14-realm grand campaigns with real rivers, mountain ranges, and strategic Economic Landmarks.',
+      'Projects fast Natural Earth 1:50m real-world vector coastlines across 4 expanding campaign stages (6 Regional theaters, 6 Continental maps, 3 Hi-Res Super-Regions, and the Ultra-Res World Stage) scaled with real rivers, mountain ranges, and strategic Economic Landmarks.',
     impact: 'Razor-sharp map legibility at any zoom level on authentic geographic chokepoints.',
   },
   {

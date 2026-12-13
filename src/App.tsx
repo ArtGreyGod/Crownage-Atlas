@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { KeyRound } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { KeyRound, Swords } from 'lucide-react';
 import { EndModal } from './components/EndModal';
 import { CameraControlHandle, GameCanvas, HoverInfo } from './components/GameCanvas';
 import { GuideModal } from './components/GuideModal';
+import { HoverTooltip } from './components/HoverTooltip';
 import { SaveLoadModal } from './components/SaveLoadModal';
 import { SovereignVaultDrawer } from './components/SovereignVaultDrawer';
 import { CouncilTab, StatecraftCouncil } from './components/StatecraftCouncil';
@@ -153,10 +154,56 @@ export default function App() {
 
   const [hud, setHud] = useState<HudSnapshot>(() => safeEngineRef.current.getHudSnapshot());
   const wasPlayingBeforeGuideRef = useRef<boolean>(false);
+  const wasPlayingBeforeSaveLoadRef = useRef<boolean>(false);
+  const wasPlayingBeforeWarConfirmRef = useRef<boolean>(false);
+  const crownTapsRef = useRef<number>(0);
+  crownTapsRef.current = crownTaps;
+  const tooltipElRef = useRef<HTMLDivElement | null>(null);
+  const hoverPosRef = useRef<{ x: number; y: number }>({ x: -9999, y: -9999 });
 
   const syncHud = useCallback(() => {
     setHud(safeEngineRef.current.getHudSnapshot());
   }, [safeEngineRef]);
+
+  const applyTooltipPos = useCallback((x: number, y: number) => {
+    const el = tooltipElRef.current;
+    if (!el || typeof window === 'undefined') return;
+    const w = el.offsetWidth || 268;
+    const h = el.offsetHeight || 195;
+    const tx = Math.min(window.innerWidth - w - 12, Math.max(12, x + 18));
+    const ty = Math.min(window.innerHeight - h - 12, Math.max(72, y + 18));
+    el.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+  }, []);
+
+  const handleHoverPosUpdate = useCallback(
+    (pos: { x: number; y: number } | null) => {
+      if (!pos) {
+        hoverPosRef.current = { x: -9999, y: -9999 };
+        if (tooltipElRef.current) {
+          tooltipElRef.current.style.transform = 'translate3d(-9999px, -9999px, 0)';
+        }
+        return;
+      }
+      hoverPosRef.current = pos;
+      applyTooltipPos(pos.x, pos.y);
+    },
+    [applyTooltipPos]
+  );
+
+  useLayoutEffect(() => {
+    if (hoverInfo && hoverPosRef.current.x > -9000) {
+      applyTooltipPos(hoverPosRef.current.x, hoverPosRef.current.y);
+    }
+  }, [hoverInfo, applyTooltipPos]);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const showSealNotice = useCallback((title: string, body: string, durationMs = 5600) => {
     setSealNotice({ title, body });
@@ -186,22 +233,23 @@ export default function App() {
       }
       return;
     }
-    setCrownTaps((prev) => {
-      const next = prev + 1;
-      if (next >= 7) {
-        audioEngine.playSealUnlocked(1);
-        const updated = { ...sealState, seal1: true };
-        setSealState(updated);
-        writeVaultStorage(updated);
-        showSealNotice(
-          'Seal I Broken · The Sevenfold Crown',
-          'A hidden brass mechanism stirs in the Field Codex (Guide) — seek Cartographer’s Margin · Folio IX.'
-        );
-        return 7;
-      }
+    const next = crownTapsRef.current + 1;
+    if (next >= 7) {
+      audioEngine.playSealUnlocked(1);
+      const updated = { ...sealState, seal1: true };
+      setSealState(updated);
+      writeVaultStorage(updated);
+      showSealNotice(
+        'Seal I Broken · The Sevenfold Crown',
+        'A hidden brass mechanism stirs in the Field Codex (Guide) — seek Cartographer’s Margin · Folio IX.'
+      );
+      setCrownTaps(7);
+      crownTapsRef.current = 7;
+    } else {
       audioEngine.playSealTap(next);
-      return next;
-    });
+      setCrownTaps(next);
+      crownTapsRef.current = next;
+    }
   }, [sealState, showSealNotice]);
 
   const handleBreakSeal2 = useCallback(() => {
@@ -274,6 +322,7 @@ export default function App() {
       audioEngine.playUiClick();
       setSelectedMap(id);
       setCommandMode('ATTACK');
+      setTouchNavMode('COMMAND');
       setAllocationPct(0.4);
       setSimSpeed(1);
       setHoverInfo(null);
@@ -282,6 +331,9 @@ export default function App() {
       setCouncilOpen(false);
       setSaveLoadOpen(false);
       setVaultOpen(false);
+      wasPlayingBeforeGuideRef.current = false;
+      wasPlayingBeforeSaveLoadRef.current = false;
+      wasPlayingBeforeWarConfirmRef.current = false;
       safeEngineRef.current.simSpeed = 1;
       safeEngineRef.current.startNewMatch(id, selectedDifficulty);
       syncHud();
@@ -384,12 +436,16 @@ export default function App() {
     audioEngine.unlock();
     audioEngine.playUiClick();
     setCommandMode('ATTACK');
+    setTouchNavMode('COMMAND');
     setAllocationPct(0.4);
     setSimSpeed(1);
     setHoverInfo(null);
     setPendingWarConfirm(null);
     setGuideOpen(false);
     setCouncilOpen(false);
+    wasPlayingBeforeGuideRef.current = false;
+    wasPlayingBeforeSaveLoadRef.current = false;
+    wasPlayingBeforeWarConfirmRef.current = false;
     safeEngineRef.current.simSpeed = 1;
     safeEngineRef.current.startTutorial(selectedMap);
     syncHud();
@@ -413,10 +469,15 @@ export default function App() {
   const handleReturnTitle = useCallback(() => {
     audioEngine.playUiClick();
     setCommandMode('ATTACK');
+    setTouchNavMode('COMMAND');
     setHoverInfo(null);
     setPendingWarConfirm(null);
     setGuideOpen(false);
     setCouncilOpen(false);
+    setSaveLoadOpen(false);
+    wasPlayingBeforeGuideRef.current = false;
+    wasPlayingBeforeSaveLoadRef.current = false;
+    wasPlayingBeforeWarConfirmRef.current = false;
     const targetMap: MapId = isMapUnlocked(selectedMap, conqueredTheaters, vaultUnlockAll)
       ? selectedMap
       : 'iberian_strait';
@@ -473,15 +534,38 @@ export default function App() {
     [safeEngineRef, syncHud]
   );
 
-  const handleRequestDeclareWar = useCallback((req: PendingWarConfirmation) => {
-    audioEngine.unlock();
-    audioEngine.playUiClick();
-    setPendingWarConfirm(req);
-  }, []);
+  const handleRequestDeclareWar = useCallback(
+    (req: PendingWarConfirmation) => {
+      audioEngine.unlock();
+      audioEngine.playUiClick();
+      const eng = safeEngineRef.current;
+      wasPlayingBeforeWarConfirmRef.current = eng.phase === 'PLAYING';
+      if (eng.phase === 'PLAYING') {
+        eng.phase = 'PAUSED';
+        setHoverInfo(null);
+        syncHud();
+      }
+      setPendingWarConfirm(req);
+    },
+    [safeEngineRef, syncHud]
+  );
+
+  const handleCouncilRequestDeclareWar = useCallback(
+    (realmId: number) => {
+      const req = safeEngineRef.current.inspectPlayerDeclareWarTarget(realmId);
+      if (req) {
+        handleRequestDeclareWar(req);
+      } else {
+        syncHud();
+      }
+    },
+    [safeEngineRef, handleRequestDeclareWar, syncHud]
+  );
 
   const handleConfirmDeclareWar = useCallback(() => {
     if (!pendingWarConfirm) return;
-    safeEngineRef.current.declareWar(
+    const eng = safeEngineRef.current;
+    eng.declareWar(
       1,
       pendingWarConfirm.targetRealmId,
       pendingWarConfirm.queuedOrder ?? undefined,
@@ -490,13 +574,33 @@ export default function App() {
       false
     );
     setPendingWarConfirm(null);
+    if (
+      wasPlayingBeforeWarConfirmRef.current &&
+      !guideOpen &&
+      !saveLoadOpen &&
+      eng.phase === 'PAUSED'
+    ) {
+      eng.phase = 'PLAYING';
+    }
+    wasPlayingBeforeWarConfirmRef.current = false;
     syncHud();
-  }, [pendingWarConfirm, safeEngineRef, syncHud]);
+  }, [pendingWarConfirm, guideOpen, saveLoadOpen, safeEngineRef, syncHud]);
 
   const handleCancelDeclareWar = useCallback(() => {
     audioEngine.playUiClick();
     setPendingWarConfirm(null);
-  }, []);
+    const eng = safeEngineRef.current;
+    if (
+      wasPlayingBeforeWarConfirmRef.current &&
+      !guideOpen &&
+      !saveLoadOpen &&
+      eng.phase === 'PAUSED'
+    ) {
+      eng.phase = 'PLAYING';
+    }
+    wasPlayingBeforeWarConfirmRef.current = false;
+    syncHud();
+  }, [guideOpen, saveLoadOpen, safeEngineRef, syncHud]);
 
   const handleResolveDiplomaticDispatch = useCallback(
     (uid: number, choiceId: string) => {
@@ -561,8 +665,31 @@ export default function App() {
     audioEngine.unlock();
     audioEngine.playUiClick();
     refreshSaves();
+    const eng = safeEngineRef.current;
+    wasPlayingBeforeSaveLoadRef.current = eng.phase === 'PLAYING';
+    if (eng.phase === 'PLAYING') {
+      eng.phase = 'PAUSED';
+      setHoverInfo(null);
+      syncHud();
+    }
     setSaveLoadOpen(true);
-  }, [refreshSaves]);
+  }, [refreshSaves, safeEngineRef, syncHud]);
+
+  const handleCloseSaveLoad = useCallback(() => {
+    audioEngine.playUiClick();
+    setSaveLoadOpen(false);
+    const eng = safeEngineRef.current;
+    if (
+      wasPlayingBeforeSaveLoadRef.current &&
+      !guideOpen &&
+      !pendingWarConfirm &&
+      eng.phase === 'PAUSED'
+    ) {
+      eng.phase = 'PLAYING';
+      syncHud();
+    }
+    wasPlayingBeforeSaveLoadRef.current = false;
+  }, [guideOpen, pendingWarConfirm, safeEngineRef, syncHud]);
 
   const handleSaveToSlot = useCallback(
     (slotId: string, slotName: string) => {
@@ -573,6 +700,12 @@ export default function App() {
         audioEngine.playPactSigned();
         eng.setAlert(`Campaign saved to ${slotName}.`, 'emerald');
         refreshSaves();
+        syncHud();
+      } else {
+        eng.setAlert(
+          'Save failed — browser storage quota exceeded. Delete an old save slot and retry.',
+          'crimson'
+        );
         syncHud();
       }
     },
@@ -591,11 +724,15 @@ export default function App() {
         setSelectedDifficulty(save.difficultyId);
         setSimSpeed(save.simSpeed || 1);
         setCommandMode('ATTACK');
+        setTouchNavMode('COMMAND');
         setHoverInfo(null);
         setPendingWarConfirm(null);
         setGuideOpen(false);
         setCouncilOpen(false);
         setSaveLoadOpen(false);
+        wasPlayingBeforeGuideRef.current = false;
+        wasPlayingBeforeSaveLoadRef.current = false;
+        wasPlayingBeforeWarConfirmRef.current = false;
         syncHud();
       }
     },
@@ -625,10 +762,14 @@ export default function App() {
       setConqueredTheaters(updated);
       setSelectedMap(eng.mapId);
       setCommandMode('ATTACK');
+      setTouchNavMode('COMMAND');
       setHoverInfo(null);
       setPendingWarConfirm(null);
       setCouncilOpen(false);
       setSaveLoadOpen(false);
+      wasPlayingBeforeGuideRef.current = false;
+      wasPlayingBeforeSaveLoadRef.current = false;
+      wasPlayingBeforeWarConfirmRef.current = false;
       // Immediately auto-save the newly expanded Stage II Continental Atlas!
       const data = eng.exportSaveData(AUTOSAVE_SLOT_ID, 'Royal Auto-Save', true);
       saveCampaignToSlot(data);
@@ -669,16 +810,38 @@ export default function App() {
     [safeEngineRef, syncHud]
   );
 
+  const handleOpenGuideRules = useCallback(() => {
+    handleOpenGuide('rules');
+  }, [handleOpenGuide]);
+
   const handleCloseGuide = useCallback(() => {
     audioEngine.playUiClick();
     setGuideOpen(false);
     const eng = safeEngineRef.current;
-    if (wasPlayingBeforeGuideRef.current && eng.phase === 'PAUSED') {
+    if (
+      wasPlayingBeforeGuideRef.current &&
+      !saveLoadOpen &&
+      !pendingWarConfirm &&
+      eng.phase === 'PAUSED'
+    ) {
       eng.phase = 'PLAYING';
       syncHud();
     }
     wasPlayingBeforeGuideRef.current = false;
-  }, [safeEngineRef, syncHud]);
+  }, [saveLoadOpen, pendingWarConfirm, safeEngineRef, syncHud]);
+
+  const handleCloseCouncil = useCallback(() => {
+    audioEngine.playUiClick();
+    setCouncilOpen(false);
+  }, []);
+
+  const handleCloseVault = useCallback(() => {
+    setVaultOpen(false);
+  }, []);
+
+  const handleOpenVaultFromGuide = useCallback(() => {
+    setVaultOpen(true);
+  }, []);
 
   const handleSetSimSpeed = useCallback(
     (speed: number) => {
@@ -690,11 +853,10 @@ export default function App() {
 
   const handleToggleSpeed = useCallback(() => {
     audioEngine.playUiClick();
-    setSimSpeed((prev) => {
-      const next = prev === 1 ? 2 : prev === 2 ? 3 : 1;
-      safeEngineRef.current.simSpeed = next;
-      return next;
-    });
+    const cur = safeEngineRef.current.simSpeed;
+    const next = cur === 1 ? 2 : cur === 2 ? 3 : 1;
+    safeEngineRef.current.simSpeed = next;
+    setSimSpeed(next);
   }, [safeEngineRef]);
 
   const handleToggleMute = useCallback(() => {
@@ -855,30 +1017,86 @@ export default function App() {
     syncHud();
   }, [safeEngineRef, syncHud]);
 
+  const keyStateRef = useRef({
+    saveLoadOpen,
+    guideOpen,
+    councilOpen,
+    pendingWarConfirm,
+    allocationPct,
+    sealState,
+    handleCloseSaveLoad,
+    handleCloseGuide,
+    handleOpenGuide,
+    handleOpenCouncil,
+    handleStartGame,
+    handleToggleMute,
+    handleTogglePause,
+    handleToggleVault,
+    handleUnlockVault,
+    handleSetCommandMode,
+    handleCancelDeclareWar,
+    syncHud,
+  });
+  keyStateRef.current = {
+    saveLoadOpen,
+    guideOpen,
+    councilOpen,
+    pendingWarConfirm,
+    allocationPct,
+    sealState,
+    handleCloseSaveLoad,
+    handleCloseGuide,
+    handleOpenGuide,
+    handleOpenCouncil,
+    handleStartGame,
+    handleToggleMute,
+    handleTogglePause,
+    handleToggleVault,
+    handleUnlockVault,
+    handleSetCommandMode,
+    handleCancelDeclareWar,
+    syncHud,
+  };
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
         return;
       }
+      const ks = keyStateRef.current;
       const key = e.key.toLowerCase();
       const eng = safeEngineRef.current;
 
+      // Cancel War Confirmation modal first on Escape, and block hotkeys underneath
+      if (ks.pendingWarConfirm) {
+        if (key === 'escape') {
+          e.preventDefault();
+          ks.handleCancelDeclareWar();
+        }
+        return;
+      }
+
       // Toggle Sovereign Vault with ~ / ` once unsealed
-      if (sealState.unlocked && (e.code === 'Backquote' || e.key === '~' || e.key === '`')) {
+      if (ks.sealState.unlocked && (e.code === 'Backquote' || e.key === '~' || e.key === '`')) {
         e.preventDefault();
-        handleToggleVault();
+        ks.handleToggleVault();
         return;
       }
 
       // Seal III Imperial Cipher listener (active once Seal I & II are broken)
-      if (!guideOpen && sealState.seal1 && sealState.seal2 && !sealState.unlocked) {
+      if (!ks.guideOpen && ks.sealState.seal1 && ks.sealState.seal2 && !ks.sealState.unlocked) {
         if (/^[a-z]$/.test(key)) {
           wordBufRef.current = (wordBufRef.current + key).slice(-8);
           if (wordBufRef.current.endsWith('crown')) {
             wordBufRef.current = '';
             arrowBufRef.current = [];
             e.preventDefault();
-            handleUnlockVault();
+            ks.handleUnlockVault();
             return;
           }
         } else if (key.startsWith('arrow')) {
@@ -890,30 +1108,29 @@ export default function App() {
             wordBufRef.current = '';
             arrowBufRef.current = [];
             e.preventDefault();
-            handleUnlockVault();
+            ks.handleUnlockVault();
             return;
           }
         }
       }
 
-      if (saveLoadOpen) {
+      if (ks.saveLoadOpen) {
         if (key === 'escape') {
           e.preventDefault();
-          audioEngine.playUiClick();
-          setSaveLoadOpen(false);
+          ks.handleCloseSaveLoad();
         }
         return;
       }
 
-      if (guideOpen) {
+      if (ks.guideOpen) {
         if (key === 'escape' || key === 'g') {
           e.preventDefault();
-          handleCloseGuide();
+          ks.handleCloseGuide();
         }
         return;
       }
 
-      if (councilOpen) {
+      if (ks.councilOpen) {
         if (key === 'escape' || key === 'c') {
           e.preventDefault();
           audioEngine.playUiClick();
@@ -923,32 +1140,33 @@ export default function App() {
       }
 
       if (eng.phase === 'TITLE_MENU') {
-        if (key === 'enter' || key === ' ') {
+        const isButtonFocused = document.activeElement instanceof HTMLButtonElement;
+        if ((key === 'enter' || key === ' ') && !isButtonFocused) {
           e.preventDefault();
-          handleStartGame();
+          ks.handleStartGame();
         } else if (key === 'g') {
           e.preventDefault();
-          handleOpenGuide('upgrades');
+          ks.handleOpenGuide('upgrades');
         } else if (key === 'm') {
-          handleToggleMute();
+          ks.handleToggleMute();
         }
         return;
       }
 
       if (key === 'g') {
         e.preventDefault();
-        handleOpenGuide('rules');
+        ks.handleOpenGuide('rules');
         return;
       }
       if (key === 'm') {
-        handleToggleMute();
+        ks.handleToggleMute();
         return;
       }
 
       if (eng.phase === 'PLAYING' || eng.phase === 'PAUSED') {
         if (key === 'c' && eng.phase === 'PLAYING') {
           e.preventDefault();
-          handleOpenCouncil();
+          ks.handleOpenCouncil();
           return;
         }
         if (key === 'escape') {
@@ -956,7 +1174,7 @@ export default function App() {
           if (eng.godMode.brush !== 'NONE') {
             eng.godMode.brush = 'NONE';
             audioEngine.playUiClick();
-            syncHud();
+            ks.syncHud();
             return;
           }
           if (
@@ -967,15 +1185,15 @@ export default function App() {
               eng.selectedTownId !== null)
           ) {
             eng.clearAllSelections();
-            syncHud();
+            ks.syncHud();
             return;
           }
-          handleTogglePause();
+          ks.handleTogglePause();
           return;
         }
         if (key === ' ') {
           e.preventDefault();
-          handleTogglePause();
+          ks.handleTogglePause();
           return;
         }
       }
@@ -987,7 +1205,7 @@ export default function App() {
         eng.selectAllPlayerRegiments();
         setCommandMode('ATTACK');
         audioEngine.playUiClick();
-        syncHud();
+        ks.syncHud();
         return;
       }
 
@@ -995,50 +1213,42 @@ export default function App() {
         e.preventDefault();
         eng.cyclePlayerRegiment();
         setCommandMode('ATTACK');
-        syncHud();
+        ks.syncHud();
         return;
       }
 
-      if (key === '1') handleSetCommandMode('ATTACK');
-      else if (key === '2') handleSetCommandMode('MUSTER');
-      else if (key === '3') handleSetCommandMode('CORRIDOR');
-      else if (key === '4') handleSetCommandMode('GARRISON');
-      else if (key === '5') handleSetCommandMode('OUTPOST');
-      else if (key === '6') handleSetCommandMode('TOWN');
-      else if (key === '7') handleSetCommandMode('FORT');
-      else if (key === '8') handleSetCommandMode('PORT');
-      else if (key === '9') handleSetCommandMode('PACT');
+      if (key === '1') ks.handleSetCommandMode('ATTACK');
+      else if (key === '2') ks.handleSetCommandMode('MUSTER');
+      else if (key === '3') ks.handleSetCommandMode('CORRIDOR');
+      else if (key === '4') ks.handleSetCommandMode('GARRISON');
+      else if (key === '5') ks.handleSetCommandMode('OUTPOST');
+      else if (key === '6') ks.handleSetCommandMode('TOWN');
+      else if (key === '7') ks.handleSetCommandMode('FORT');
+      else if (key === '8') ks.handleSetCommandMode('PORT');
+      else if (key === '9') ks.handleSetCommandMode('PACT');
       else if (key === 'f') {
         if (eng.selectedPortId !== null) {
-          eng.launchFleetFromPort(eng.selectedPortId, allocationPct);
-          syncHud();
+          eng.launchFleetFromPort(eng.selectedPortId, ks.allocationPct);
+          ks.syncHud();
         }
       } else if (key === 'e' && eng.selectedGarrisonIds.length > 0) {
         eng.sortieSelectedGarrisons();
-        syncHud();
+        ks.syncHud();
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    saveLoadOpen,
-    guideOpen,
-    councilOpen,
-    allocationPct,
-    sealState,
-    safeEngineRef,
-    handleCloseGuide,
-    handleOpenGuide,
-    handleOpenCouncil,
-    handleStartGame,
-    handleToggleMute,
-    handleTogglePause,
-    handleToggleVault,
-    handleUnlockVault,
-    handleSetCommandMode,
-    syncHud,
-  ]);
+  }, [safeEngineRef]);
+
+  // Auto-close Council & War Confirmation when match ends
+  useEffect(() => {
+    if (hud.phase === 'VICTORY' || hud.phase === 'GAME_OVER') {
+      setCouncilOpen(false);
+      setPendingWarConfirm(null);
+      wasPlayingBeforeWarConfirmRef.current = false;
+    }
+  }, [hud.phase]);
 
   // Automatic periodic auto-save every 45s during active campaigns
   useEffect(() => {
@@ -1063,6 +1273,8 @@ export default function App() {
     }
   }, [hud.phase, hud.isTutorialMode, hud.mapId, hud.elapsedSec, performAutoSave]);
 
+  const inputBlocked = guideOpen || councilOpen || saveLoadOpen || Boolean(pendingWarConfirm);
+
   return (
     <main className="relative w-screen h-[100dvh] overflow-hidden bg-[#09111E]">
       <GameCanvas
@@ -1072,9 +1284,11 @@ export default function App() {
         allocationPct={allocationPct}
         graphicsResolution={graphicsResolution}
         touchNavMode={touchNavMode}
+        inputBlocked={inputBlocked}
         cameraControlRef={cameraControlRef}
         onHudUpdate={setHud}
         onHoverChange={setHoverInfo}
+        onHoverPosUpdate={handleHoverPosUpdate}
         onModeAutoReset={setCommandMode}
         onRequestDeclareWar={handleRequestDeclareWar}
       />
@@ -1106,81 +1320,87 @@ export default function App() {
       )}
 
       {hud.phase !== 'TITLE_MENU' && (
-        <TacticalHud
-          hud={hud}
-          commandMode={commandMode}
-          musterClass={musterClass}
-          allocationPct={allocationPct}
-          simSpeed={simSpeed}
-          muted={muted}
-          graphicsResolution={graphicsResolution}
-          touchNavMode={touchNavMode}
-          hoverInfo={hoverInfo}
-          vaultUnlocked={sealState.unlocked}
-          vaultOpen={vaultOpen}
-          seal1Unlocked={sealState.seal1}
-          onSetCommandMode={handleSetCommandMode}
-          onSetMusterClass={handleSetMusterClass}
-          onSetAllocationPct={setAllocationPct}
-          onSelectGraphicsResolution={handleSelectGraphicsResolution}
-          onSetTouchNavMode={setTouchNavMode}
-          onZoomIn={handleZoomIn}
-          onZoomOut={handleZoomOut}
-          onToggleSpeed={handleToggleSpeed}
-          onTogglePause={handleTogglePause}
-          onToggleMute={handleToggleMute}
-          onOpenGuide={handleOpenGuide}
-          onCrownTap={handleCrownTap}
-          onToggleVault={handleToggleVault}
-          onSkipTutorialStep={handleSkipTutorialStep}
-          onExitTutorialToFreePlay={handleExitTutorialToFreePlay}
-          onStartFullCampaign={handleStartGame}
-          onBreakPact={handleBreakPact}
-          onLaunchSelectedFleet={handleLaunchSelectedFleet}
-          onClearSelectedPort={handleClearSelectedPort}
-          onReinforceGarrison={handleReinforceGarrison}
-          onSortieGarrison={handleSortieGarrison}
-          onRecallGarrison={handleRecallGarrison}
-          onClearSelectedGarrison={handleClearSelectedGarrison}
-          onClearCorridors={handleClearCorridors}
-          onCycleRegiment={handleCycleRegiment}
-          onSelectAllRegiments={handleSelectAllRegiments}
-          onSetRegimentStance={handleSetRegimentStance}
-          onReinforceRegiment={handleReinforceRegiment}
-          onDisbandRegiment={handleDisbandRegiment}
-          onClearSelectedRegiment={handleClearSelectedRegiment}
-          onSetTaxPolicy={handleSetTaxPolicy}
-          onUpgradeTown={handleUpgradeTown}
-          onClearSelectedTown={handleClearSelectedTown}
-          onIssueWarBond={handleIssueWarBond}
-          onLevyMercenaries={handleLevyMercenaries}
-          onOpenCouncil={handleOpenCouncil}
-          onResolveEvent={handleResolveEvent}
-          onOpenSaveLoad={handleOpenSaveLoad}
-          pendingWarConfirm={pendingWarConfirm}
-          onConfirmDeclareWar={handleConfirmDeclareWar}
-          onCancelDeclareWar={handleCancelDeclareWar}
-          onResolveDiplomaticDispatch={handleResolveDiplomaticDispatch}
-          onRenewPact={handleRenewPact}
-          onBreakAlliance={handleBreakAlliance}
-          onSueForPeace={handleSueForPeace}
-        />
+        <>
+          <TacticalHud
+            hud={hud}
+            commandMode={commandMode}
+            musterClass={musterClass}
+            allocationPct={allocationPct}
+            simSpeed={simSpeed}
+            muted={muted}
+            graphicsResolution={graphicsResolution}
+            touchNavMode={touchNavMode}
+            vaultUnlocked={sealState.unlocked}
+            vaultOpen={vaultOpen}
+            seal1Unlocked={sealState.seal1}
+            onSetCommandMode={handleSetCommandMode}
+            onSetMusterClass={handleSetMusterClass}
+            onSetAllocationPct={setAllocationPct}
+            onSelectGraphicsResolution={handleSelectGraphicsResolution}
+            onSetTouchNavMode={setTouchNavMode}
+            onZoomIn={handleZoomIn}
+            onZoomOut={handleZoomOut}
+            onToggleSpeed={handleToggleSpeed}
+            onTogglePause={handleTogglePause}
+            onToggleMute={handleToggleMute}
+            onOpenGuide={handleOpenGuide}
+            onCrownTap={handleCrownTap}
+            onToggleVault={handleToggleVault}
+            onSkipTutorialStep={handleSkipTutorialStep}
+            onExitTutorialToFreePlay={handleExitTutorialToFreePlay}
+            onStartFullCampaign={handleStartGame}
+            onBreakPact={handleBreakPact}
+            onLaunchSelectedFleet={handleLaunchSelectedFleet}
+            onClearSelectedPort={handleClearSelectedPort}
+            onReinforceGarrison={handleReinforceGarrison}
+            onSortieGarrison={handleSortieGarrison}
+            onRecallGarrison={handleRecallGarrison}
+            onClearSelectedGarrison={handleClearSelectedGarrison}
+            onClearCorridors={handleClearCorridors}
+            onCycleRegiment={handleCycleRegiment}
+            onSelectAllRegiments={handleSelectAllRegiments}
+            onSetRegimentStance={handleSetRegimentStance}
+            onReinforceRegiment={handleReinforceRegiment}
+            onDisbandRegiment={handleDisbandRegiment}
+            onClearSelectedRegiment={handleClearSelectedRegiment}
+            onSetTaxPolicy={handleSetTaxPolicy}
+            onUpgradeTown={handleUpgradeTown}
+            onClearSelectedTown={handleClearSelectedTown}
+            onIssueWarBond={handleIssueWarBond}
+            onLevyMercenaries={handleLevyMercenaries}
+            onOpenCouncil={handleOpenCouncil}
+            onResolveEvent={handleResolveEvent}
+            onOpenSaveLoad={handleOpenSaveLoad}
+            onResolveDiplomaticDispatch={handleResolveDiplomaticDispatch}
+            onRenewPact={handleRenewPact}
+            onBreakAlliance={handleBreakAlliance}
+            onSueForPeace={handleSueForPeace}
+          />
+          <HoverTooltip
+            hoverInfo={hoverInfo}
+            allocationPct={allocationPct}
+            effectiveCosts={hud.effectiveCosts}
+            tooltipElRef={tooltipElRef}
+          />
+        </>
       )}
 
       <StatecraftCouncil
         open={councilOpen}
         activeTab={councilTab}
         onChangeTab={setCouncilTab}
-        onClose={() => setCouncilOpen(false)}
+        onClose={handleCloseCouncil}
         hud={hud}
         onSelectTech={handleSelectTech}
         onSelectCivic={handleSelectCivic}
         onTogglePolicy={handleTogglePolicy}
         onDiplomacyAction={handleDiplomacyAction}
+        onRequestDeclareWar={handleCouncilRequestDeclareWar}
+        onBreakPact={handleBreakPact}
         onCallAllyOffensive={handleCallAllyOffensive}
       />
 
-      {!guideOpen && !councilOpen && !saveLoadOpen && (
+      {!guideOpen && !councilOpen && !saveLoadOpen && !pendingWarConfirm && (
         <EndModal
           hud={hud}
           graphicsResolution={graphicsResolution}
@@ -1188,7 +1408,7 @@ export default function App() {
           onResume={handleTogglePause}
           onPlayAgain={hud.isTutorialMode ? handleStartTutorial : handleStartGame}
           onReturnTitle={handleReturnTitle}
-          onOpenGuide={() => handleOpenGuide('rules')}
+          onOpenGuide={handleOpenGuideRules}
           onExpandAtlas={handleExpandAtlas}
           onOpenSaveLoad={handleOpenSaveLoad}
         />
@@ -1205,7 +1425,7 @@ export default function App() {
         onSaveToSlot={handleSaveToSlot}
         onLoadFromSlot={handleLoadFromSlot}
         onDeleteSlot={handleDeleteSlot}
-        onClose={() => setSaveLoadOpen(false)}
+        onClose={handleCloseSaveLoad}
       />
 
       <GuideModal
@@ -1218,7 +1438,7 @@ export default function App() {
         onChangeTab={setGuideTab}
         onBreakSeal2={handleBreakSeal2}
         onUnlockVault={handleUnlockVault}
-        onOpenVault={() => setVaultOpen(true)}
+        onOpenVault={handleOpenVaultFromGuide}
         onClose={handleCloseGuide}
       />
 
@@ -1232,9 +1452,104 @@ export default function App() {
           onQuickLaunchMap={handleQuickLaunchMap}
           onSetSimSpeed={handleSetSimSpeed}
           onSyncHud={syncHud}
-          onClose={() => setVaultOpen(false)}
+          onClose={handleCloseVault}
           onResealVault={handleResealVault}
         />
+      )}
+
+      {/* Top-Level War Declaration Confirmation Modal (works over Council or Map) */}
+      {pendingWarConfirm && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 px-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={handleCancelDeclareWar}
+        >
+          <div
+            className="w-full max-w-md bg-[#0F172A] border border-amber-500/60 rounded-lg shadow-2xl p-4 sm:p-5 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2 text-amber-300">
+              <Swords className="w-5 h-5" />
+              <h3 className="text-base font-bold text-white">Declare War?</h3>
+            </div>
+
+            <p className="text-sm text-slate-200 leading-relaxed">
+              Declare war on <span className="font-semibold text-white">{pendingWarConfirm.targetName}</span>?{' '}
+              {pendingWarConfirm.queuedOrder
+                ? 'Your queued attack begins automatically in '
+                : 'Hostilities open automatically in '}
+              <span className="font-mono-num font-bold text-amber-300">
+                {pendingWarConfirm.countdownSec}s
+              </span>
+              .
+            </p>
+
+            <div className="space-y-1.5 text-xs">
+              {pendingWarConfirm.hasClaim ? (
+                <div className="px-2.5 py-1.5 rounded bg-emerald-950/60 border border-emerald-500/40 text-emerald-300">
+                  Fabricated Claim active: +10% assault force, and no global reputation penalty.
+                </div>
+              ) : (
+                <div className="px-2.5 py-1.5 rounded bg-amber-950/60 border border-amber-500/40 text-amber-200">
+                  No Fabricated Claim: declaring war costs -10 Relations globally &amp; -10 Realm Reputation.
+                </div>
+              )}
+
+              {pendingWarConfirm.isTruceBreak && (
+                <div className="px-2.5 py-1.5 rounded bg-red-950/70 border border-red-500/60 text-red-200">
+                  Breaking active Peace Truce ({Math.ceil(pendingWarConfirm.truceRemainingSec)}s left): -15 Relations globally &amp; -22 Realm Reputation.
+                </div>
+              )}
+
+              {pendingWarConfirm.defendingAllyNames.length > 0 && (
+                <div className="px-2.5 py-1.5 rounded bg-red-950/70 border border-red-500/60 text-red-200">
+                  Defensive Allies will join immediately: {pendingWarConfirm.defendingAllyNames.join(', ')}.
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={handleCancelDeclareWar}
+                className="px-3.5 py-1.5 text-xs font-medium text-slate-300 border border-slate-700 rounded hover:bg-slate-800 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeclareWar}
+                className="px-3.5 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-500 rounded shadow cursor-pointer"
+              >
+                Declare War ({pendingWarConfirm.countdownSec}s)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Top-Level Live Event Alert Toast (visible above modals & HUD) */}
+      {hud.recentAlert && hud.phase !== 'TITLE_MENU' && (
+        <div
+          key={hud.recentAlert.id}
+          className="fixed top-20 left-1/2 -translate-x-1/2 pointer-events-none z-[60]"
+          role="status"
+        >
+          <div
+            className={`px-4 py-1.5 rounded-md border text-xs font-medium bg-[#111827]/95 shadow-lg whitespace-nowrap ${
+              hud.recentAlert.tone === 'crimson'
+                ? 'border-red-500/70 text-red-200'
+                : hud.recentAlert.tone === 'gold'
+                  ? 'border-[#E5A93C]/70 text-[#FDE68A]'
+                  : hud.recentAlert.tone === 'emerald'
+                    ? 'border-emerald-500/70 text-emerald-200'
+                    : 'border-sky-500/70 text-sky-200'
+            }`}
+          >
+            {hud.recentAlert.text}
+          </div>
+        </div>
       )}
 
       {/* Ceremonial Three-Seal Toast Banner */}
