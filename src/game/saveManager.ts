@@ -1,3 +1,4 @@
+import { migrateSaveData } from './saveMigration';
 import {
   CampaignSaveData,
   getMapMeta,
@@ -68,8 +69,8 @@ export function saveCampaignToSlot(save: CampaignSaveData): boolean {
 export function loadCampaignFromSlot(slotId: string): CampaignSaveData | null {
   const all = readRawSaves();
   const data = all[slotId];
-  if (!data || data.version !== 1) return null;
-  return data;
+  if (!data || (data.version !== 1 && data.version !== 2)) return null;
+  return migrateSaveData(data);
 }
 
 export function deleteSaveSlot(slotId: string): void {
@@ -83,7 +84,7 @@ export function deleteSaveSlot(slotId: string): void {
 export function listSaveSummaries(): SaveSlotSummary[] {
   const all = readRawSaves();
   const list = Object.values(all)
-    .filter((s) => s && s.version === 1)
+    .filter((s) => s && (s.version === 1 || s.version === 2))
     .map(buildSaveSummary);
 
   list.sort((a, b) => {
@@ -95,7 +96,7 @@ export function listSaveSummaries(): SaveSlotSummary[] {
 
 export function getLatestSaveSummary(): SaveSlotSummary | null {
   const all = readRawSaves();
-  const saves = Object.values(all).filter((s) => s && s.version === 1);
+  const saves = Object.values(all).filter((s) => s && (s.version === 1 || s.version === 2));
   if (saves.length === 0) return null;
   saves.sort((a, b) => b.savedAt - a.savedAt);
   return buildSaveSummary(saves[0]);

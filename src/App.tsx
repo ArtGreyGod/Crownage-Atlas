@@ -31,6 +31,7 @@ import {
   HudSnapshot,
   isMapUnlocked,
   MapId,
+  PendingWarConfirmation,
   PolicyId,
   RegimentClass,
   RegimentStance,
@@ -132,6 +133,7 @@ export default function App() {
   const [latestSave, setLatestSave] = useState<SaveSlotSummary | null>(() => getLatestSaveSummary());
   const [conqueredTheaters, setConqueredTheaters] = useState<MapId[]>(() => getConqueredTheaters());
   const [hoverInfo, setHoverInfo] = useState<HoverInfo | null>(null);
+  const [pendingWarConfirm, setPendingWarConfirm] = useState<PendingWarConfirmation | null>(null);
 
   // Elaborate Three-Seal Easter Egg -> Sovereign Vault state
   const [sealState, setSealState] = useState<VaultStorageState>(() => readVaultStorage());
@@ -275,6 +277,7 @@ export default function App() {
       setAllocationPct(0.4);
       setSimSpeed(1);
       setHoverInfo(null);
+      setPendingWarConfirm(null);
       setGuideOpen(false);
       setCouncilOpen(false);
       setSaveLoadOpen(false);
@@ -369,6 +372,7 @@ export default function App() {
     setAllocationPct(0.4);
     setSimSpeed(1);
     setHoverInfo(null);
+    setPendingWarConfirm(null);
     setGuideOpen(false);
     setCouncilOpen(false);
     safeEngineRef.current.simSpeed = 1;
@@ -383,6 +387,7 @@ export default function App() {
     setAllocationPct(0.4);
     setSimSpeed(1);
     setHoverInfo(null);
+    setPendingWarConfirm(null);
     setGuideOpen(false);
     setCouncilOpen(false);
     safeEngineRef.current.simSpeed = 1;
@@ -409,6 +414,7 @@ export default function App() {
     audioEngine.playUiClick();
     setCommandMode('ATTACK');
     setHoverInfo(null);
+    setPendingWarConfirm(null);
     setGuideOpen(false);
     setCouncilOpen(false);
     const targetMap: MapId = isMapUnlocked(selectedMap, conqueredTheaters, vaultUnlockAll)
@@ -462,6 +468,71 @@ export default function App() {
   const handleResolveEvent = useCallback(
     (choiceId: string) => {
       safeEngineRef.current.resolveNarrativeEvent(choiceId);
+      syncHud();
+    },
+    [safeEngineRef, syncHud]
+  );
+
+  const handleRequestDeclareWar = useCallback((req: PendingWarConfirmation) => {
+    audioEngine.unlock();
+    audioEngine.playUiClick();
+    setPendingWarConfirm(req);
+  }, []);
+
+  const handleConfirmDeclareWar = useCallback(() => {
+    if (!pendingWarConfirm) return;
+    safeEngineRef.current.declareWar(
+      1,
+      pendingWarConfirm.targetRealmId,
+      pendingWarConfirm.queuedOrder ?? undefined,
+      pendingWarConfirm.isTruceBreak,
+      false,
+      false
+    );
+    setPendingWarConfirm(null);
+    syncHud();
+  }, [pendingWarConfirm, safeEngineRef, syncHud]);
+
+  const handleCancelDeclareWar = useCallback(() => {
+    audioEngine.playUiClick();
+    setPendingWarConfirm(null);
+  }, []);
+
+  const handleResolveDiplomaticDispatch = useCallback(
+    (uid: number, choiceId: string) => {
+      safeEngineRef.current.resolveDiplomaticDispatch(uid, choiceId);
+      syncHud();
+    },
+    [safeEngineRef, syncHud]
+  );
+
+  const handleRenewPact = useCallback(
+    (targetRealmId: number) => {
+      safeEngineRef.current.performDiplomacyAction(targetRealmId, 'RENEW_PACT');
+      syncHud();
+    },
+    [safeEngineRef, syncHud]
+  );
+
+  const handleBreakAlliance = useCallback(
+    (allianceId: number) => {
+      safeEngineRef.current.breakAllianceById(allianceId, 1);
+      syncHud();
+    },
+    [safeEngineRef, syncHud]
+  );
+
+  const handleSueForPeace = useCallback(
+    (targetRealmId: number) => {
+      safeEngineRef.current.performDiplomacyAction(targetRealmId, 'SUE_FOR_PEACE');
+      syncHud();
+    },
+    [safeEngineRef, syncHud]
+  );
+
+  const handleCallAllyOffensive = useCallback(
+    (allyId: number, enemyId: number) => {
+      safeEngineRef.current.callAllyToOffensiveWar(1, allyId, enemyId);
       syncHud();
     },
     [safeEngineRef, syncHud]
@@ -521,6 +592,7 @@ export default function App() {
         setSimSpeed(save.simSpeed || 1);
         setCommandMode('ATTACK');
         setHoverInfo(null);
+        setPendingWarConfirm(null);
         setGuideOpen(false);
         setCouncilOpen(false);
         setSaveLoadOpen(false);
@@ -554,6 +626,7 @@ export default function App() {
       setSelectedMap(eng.mapId);
       setCommandMode('ATTACK');
       setHoverInfo(null);
+      setPendingWarConfirm(null);
       setCouncilOpen(false);
       setSaveLoadOpen(false);
       // Immediately auto-save the newly expanded Stage II Continental Atlas!
@@ -1003,6 +1076,7 @@ export default function App() {
         onHudUpdate={setHud}
         onHoverChange={setHoverInfo}
         onModeAutoReset={setCommandMode}
+        onRequestDeclareWar={handleRequestDeclareWar}
       />
 
       {hud.phase === 'TITLE_MENU' && (
@@ -1083,6 +1157,13 @@ export default function App() {
           onOpenCouncil={handleOpenCouncil}
           onResolveEvent={handleResolveEvent}
           onOpenSaveLoad={handleOpenSaveLoad}
+          pendingWarConfirm={pendingWarConfirm}
+          onConfirmDeclareWar={handleConfirmDeclareWar}
+          onCancelDeclareWar={handleCancelDeclareWar}
+          onResolveDiplomaticDispatch={handleResolveDiplomaticDispatch}
+          onRenewPact={handleRenewPact}
+          onBreakAlliance={handleBreakAlliance}
+          onSueForPeace={handleSueForPeace}
         />
       )}
 
@@ -1096,6 +1177,7 @@ export default function App() {
         onSelectCivic={handleSelectCivic}
         onTogglePolicy={handleTogglePolicy}
         onDiplomacyAction={handleDiplomacyAction}
+        onCallAllyOffensive={handleCallAllyOffensive}
       />
 
       {!guideOpen && !councilOpen && !saveLoadOpen && (

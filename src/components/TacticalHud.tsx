@@ -50,6 +50,8 @@ import {
   MERCENARY_LEVY_COST,
   MERCENARY_LEVY_TROOPS,
   OddsVerdict,
+  PACT_BREAK_WARNING_SEC,
+  PendingWarConfirmation,
   REGIMENT_SPECS,
   RegimentClass,
   RegimentStance,
@@ -117,6 +119,13 @@ interface TacticalHudProps {
   onOpenCouncil: (tab?: 'RESEARCH' | 'POLICIES' | 'DIPLOMACY' | 'LEGACY') => void;
   onResolveEvent: (choiceId: string) => void;
   onOpenSaveLoad: () => void;
+  pendingWarConfirm: PendingWarConfirmation | null;
+  onConfirmDeclareWar: () => void;
+  onCancelDeclareWar: () => void;
+  onResolveDiplomaticDispatch: (uid: number, choiceId: string) => void;
+  onRenewPact: (targetRealmId: number) => void;
+  onBreakAlliance: (allianceId: number) => void;
+  onSueForPeace: (targetRealmId: number) => void;
 }
 
 const VERDICT_META: Record<
@@ -162,6 +171,26 @@ const VERDICT_META: Record<
     label: 'PACT BREAKING',
     colorClass: 'text-red-400',
     borderClass: 'border-red-500/70',
+  },
+  ALLIANCE: {
+    label: 'MILITARY ALLY',
+    colorClass: 'text-emerald-300',
+    borderClass: 'border-emerald-400/70',
+  },
+  PEACE_CONFIRM: {
+    label: 'AT PEACE · DECLARE WAR',
+    colorClass: 'text-amber-300',
+    borderClass: 'border-amber-400/70',
+  },
+  WAR_DECLARED: {
+    label: 'WAR COUNTDOWN',
+    colorClass: 'text-orange-400',
+    borderClass: 'border-orange-500/70',
+  },
+  TRUCE: {
+    label: 'TRUCE ACTIVE',
+    colorClass: 'text-sky-300',
+    borderClass: 'border-sky-400/60',
   },
 };
 
@@ -222,7 +251,21 @@ const TUTORIAL_STEPS: Array<{
     title: 'Live Battle Odds & Timed Pact',
     instruction:
       'Hover a rival border to read Live Battle Odds, or press 9 (Pact) and click a rival for a 3-minute truce.',
-    hint: 'Pacts boost allied caravan trade +40% and guarantee a 12s betrayal notice.',
+    hint: `Pacts boost allied caravan trade +40% and guarantee a ${PACT_BREAK_WARNING_SEC}s betrayal warning plus post-pact grace.`,
+  },
+  {
+    key: 'declaredWar',
+    title: 'Declare War & Countdown',
+    instruction:
+      'Click an adjacent peaceful rival in Attack mode (1) or Diplomacy Council and confirm Declare War.',
+    hint: 'Both player and AI must wait through a War Declaration countdown unless counter-attacking.',
+  },
+  {
+    key: 'suedForPeace',
+    title: 'Sue for White Peace',
+    instruction:
+      'Open Statecraft Council → Diplomacy (or click Sue Peace on an active War) to end fighting in a 120s Truce.',
+    hint: 'White Peace preserves current borders and stops ruinous War Exhaustion.',
   },
 ];
 
@@ -290,6 +333,13 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
   onOpenCouncil,
   onResolveEvent,
   onOpenSaveLoad,
+  pendingWarConfirm,
+  onConfirmDeclareWar,
+  onCancelDeclareWar,
+  onResolveDiplomaticDispatch,
+  onRenewPact,
+  onBreakAlliance,
+  onSueForPeace,
 }) => {
   const [hoveredTip, setHoveredTip] = useState<string | null>(null);
   const [standingsOpen, setStandingsOpen] = useState(false);
@@ -748,7 +798,16 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
                   <div key={s.id} className="flex items-center justify-between text-xs gap-2">
                     <span className="truncate font-medium" style={{ color: s.color }}>
                       {s.name}
-                      {s.hasPactWithPlayer && (
+                      {s.atWarWithPlayer && (
+                        <span className="text-red-400 font-normal"> · War</span>
+                      )}
+                      {!s.atWarWithPlayer && s.declaringOnPlayer && (
+                        <span className="text-amber-300 font-normal"> · Declaring</span>
+                      )}
+                      {s.hasAllianceWithPlayer && (
+                        <span className="text-emerald-300 font-normal"> · Ally</span>
+                      )}
+                      {!s.hasAllianceWithPlayer && s.hasPactWithPlayer && (
                         <span className="text-emerald-400 font-normal"> · Pact</span>
                       )}
                       {s.pactBreaking && (
@@ -785,7 +844,7 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
                 </button>
               </div>
 
-              <div className="grid grid-cols-8 gap-1 mb-3">
+              <div className="grid grid-cols-10 gap-1 mb-3">
                 {TUTORIAL_STEPS.map((st) => (
                   <div
                     key={st.key}
@@ -1204,43 +1263,151 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
             </div>
           )}
 
-          {hud.pacts.length > 0 && (
-            <div className="pointer-events-auto w-[min(16rem,calc(100vw-16px))] bg-[#111827]/95 border border-slate-700/70 rounded-md px-3 py-2.5 shadow-lg space-y-2">
-              <div className="text-[11px] font-semibold text-slate-400">Diplomatic Pacts</div>
-              {hud.pacts.map((p) => (
-                <div
-                  key={p.id}
-                  className={`flex items-center justify-between gap-2 pb-1.5 last:pb-0 border-b last:border-b-0 border-slate-800 ${
-                    p.status === 'BREAKING' ? 'text-red-300' : 'text-slate-200'
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold truncate" style={{ color: p.otherColor }}>
-                      {p.otherName}
+          {(hud.pacts.length > 0 ||
+            hud.alliances.length > 0 ||
+            hud.wars.length > 0 ||
+            hud.coalitions.some((c) => c.targetRealmId === 1)) && (
+            <div className="pointer-events-auto w-[min(17.5rem,calc(100vw-16px))] max-h-[42vh] overflow-y-auto bg-[#111827]/95 border border-slate-700/70 rounded-md px-3 py-2.5 shadow-lg space-y-2.5">
+              {hud.coalitions
+                .filter((c) => c.targetRealmId === 1)
+                .map((c) => (
+                  <div
+                    key={`coal-${c.id}`}
+                    className="px-2 py-1.5 rounded bg-red-950/60 border border-red-500/50 text-[11px]"
+                  >
+                    <div className="font-semibold text-red-300">
+                      Coalition Against You ({c.threatScore} threat)
                     </div>
-                    <div className="text-[11px] font-mono-num">
-                      {p.status === 'ACTIVE' ? (
-                        <span className="text-emerald-400">
-                          Truce · {formatClock(p.remainingSec)}
-                        </span>
-                      ) : (
-                        <span className="text-red-400 font-semibold">
-                          {p.brokenByOther ? 'BETRAYAL' : 'BREAKING'} · {Math.ceil(p.breakCountdown)}s
-                        </span>
+                    <div className="text-slate-300 truncate">{c.memberNames.join(', ')}</div>
+                  </div>
+                ))}
+
+              {hud.wars.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold text-red-300">Active Wars</div>
+                  {hud.wars.map((w) => (
+                    <div
+                      key={`war-${w.otherId}`}
+                      className="flex items-center justify-between gap-2 pb-1.5 last:pb-0 border-b last:border-b-0 border-slate-800"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold truncate" style={{ color: w.otherColor }}>
+                          {w.otherName}
+                        </div>
+                        <div className="text-[11px] font-mono-num">
+                          {w.state === 'DECLARED' ? (
+                            <span className="text-amber-300 font-semibold">
+                              WAR IN {Math.ceil(w.countdownSec)}s
+                            </span>
+                          ) : (
+                            <span className="text-red-300">
+                              WAR · Exh {w.warExhaustion}% / Enemy {w.enemyWarExhaustion}%
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {w.state === 'WAR' && (
+                        <button
+                          type="button"
+                          onClick={() => onSueForPeace(w.otherId)}
+                          className="px-2 py-1 text-[11px] font-medium text-sky-300 border border-sky-500/40 rounded hover:bg-sky-500/15 transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          Sue Peace
+                        </button>
                       )}
                     </div>
-                  </div>
-                  {p.status === 'ACTIVE' && (
-                    <button
-                      type="button"
-                      onClick={() => onBreakPact(p.id)}
-                      className="px-2 py-1 text-[11px] font-medium text-red-300 border border-red-500/40 rounded hover:bg-red-500/15 transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      Break (12s)
-                    </button>
-                  )}
+                  ))}
                 </div>
-              ))}
+              )}
+
+              {hud.alliances.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold text-emerald-300">
+                    Military Alliances
+                  </div>
+                  {hud.alliances.map((a) => (
+                    <div
+                      key={`ally-${a.id}`}
+                      className="flex items-center justify-between gap-2 pb-1.5 last:pb-0 border-b last:border-b-0 border-slate-800"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold truncate" style={{ color: a.otherColor }}>
+                          {a.otherName}
+                        </div>
+                        <div className="text-[11px] font-mono-num">
+                          {a.status === 'ACTIVE' ? (
+                            <span className="text-emerald-300">Allied · Mutual Defense</span>
+                          ) : (
+                            <span className="text-red-400 font-semibold">
+                              {a.brokenByOther ? 'ALLY BREAKING' : 'BREAKING'} · {Math.ceil(a.breakCountdown)}s
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {a.status === 'ACTIVE' && (
+                        <button
+                          type="button"
+                          onClick={() => onBreakAlliance(a.id)}
+                          className="px-2 py-1 text-[11px] font-medium text-red-300 border border-red-500/40 rounded hover:bg-red-500/15 transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          Break ({PACT_BREAK_WARNING_SEC}s)
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {hud.pacts.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold text-slate-400">Diplomatic Pacts</div>
+                  {hud.pacts.map((p) => (
+                    <div
+                      key={p.id}
+                      className={`flex items-center justify-between gap-2 pb-1.5 last:pb-0 border-b last:border-b-0 border-slate-800 ${
+                        p.status === 'BREAKING' ? 'text-red-300' : 'text-slate-200'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold truncate" style={{ color: p.otherColor }}>
+                          {p.otherName}
+                        </div>
+                        <div className="text-[11px] font-mono-num">
+                          {p.status === 'ACTIVE' ? (
+                            <span className={p.expiringSoon ? 'text-amber-300 font-semibold' : 'text-emerald-400'}>
+                              Pact · {formatClock(p.remainingSec)}
+                            </span>
+                          ) : (
+                            <span className="text-red-400 font-semibold">
+                              {p.brokenByOther ? 'BETRAYAL' : 'BREAKING'} · {Math.ceil(p.breakCountdown)}s
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {p.status === 'ACTIVE' && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          {p.expiringSoon && (
+                            <button
+                              type="button"
+                              onClick={() => onRenewPact(p.otherId)}
+                              className="px-2 py-1 text-[11px] font-medium text-emerald-300 border border-emerald-500/50 rounded hover:bg-emerald-500/15 transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              Renew
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onBreakPact(p.id)}
+                            className="px-2 py-1 text-[11px] font-medium text-red-300 border border-red-500/40 rounded hover:bg-red-500/15 transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            Break ({PACT_BREAK_WARNING_SEC}s)
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -1272,6 +1439,43 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
                     className="w-full text-left px-3 py-2 rounded border border-slate-700/90 bg-slate-900/90 hover:border-amber-400/75 hover:bg-amber-500/12 transition-colors cursor-pointer"
                   >
                     <div className="text-xs font-semibold text-amber-100">{ch.label}</div>
+                    <div className="text-[11px] font-mono-num text-slate-300 mt-0.5">
+                      {ch.effectText}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Floating Diplomatic Dispatch (Peace offers, pact renewals, coalition & intent warnings) */}
+          {isPlaying && !hud.activeEvent && hud.diplomaticDispatch && (
+            <div className="pointer-events-auto w-[min(20rem,calc(100vw-16px))] max-h-[calc(100dvh-84px)] overflow-y-auto bg-[#0F172A]/96 border border-sky-400/70 rounded-lg p-3 sm:p-3.5 shadow-2xl shadow-black/70 space-y-2 sm:space-y-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-sky-300">
+                    <Handshake className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Diplomatic Dispatch</span>
+                  </div>
+                  <div className="text-sm font-bold text-white mt-0.5 leading-snug">
+                    {hud.diplomaticDispatch.title}
+                  </div>
+                  <div className="text-[11px] text-slate-400">{hud.diplomaticDispatch.subtitle}</div>
+                </div>
+                <ScrollText className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+              </div>
+
+              <p className="text-xs text-slate-200 leading-relaxed">{hud.diplomaticDispatch.body}</p>
+
+              <div className="space-y-1.5 pt-1">
+                {hud.diplomaticDispatch.choices.map((ch) => (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    onClick={() => onResolveDiplomaticDispatch(hud.diplomaticDispatch!.uid, ch.id)}
+                    className="w-full text-left px-3 py-2 rounded border border-slate-700/90 bg-slate-900/90 hover:border-sky-400/75 hover:bg-sky-500/12 transition-colors cursor-pointer"
+                  >
+                    <div className="text-xs font-semibold text-sky-100">{ch.label}</div>
                     <div className="text-[11px] font-mono-num text-slate-300 mt-0.5">
                       {ch.effectText}
                     </div>
@@ -1551,6 +1755,16 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
                     <div className="text-[#E5A93C] font-semibold pt-0.5">
                       Enemy Caravan in raid range — push to loot gold!
                     </div>
+                  )}
+                </div>
+              )}
+              {(hoverInfo.odds.aiIntentNote || hoverInfo.odds.grudgeNote) && (
+                <div className="mt-1.5 pt-1.5 border-t border-slate-800 space-y-0.5 text-[11px]">
+                  {hoverInfo.odds.aiIntentNote && (
+                    <div className="text-sky-300 leading-snug">{hoverInfo.odds.aiIntentNote}</div>
+                  )}
+                  {hoverInfo.odds.grudgeNote && (
+                    <div className="text-red-300 leading-snug">{hoverInfo.odds.grudgeNote}</div>
                   )}
                 </div>
               )}
@@ -2245,6 +2459,68 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
                   );
                 })}
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* WAR DECLARATION CONFIRMATION MODAL */}
+      {pendingWarConfirm && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 px-4">
+          <div className="w-full max-w-md bg-[#0F172A] border border-amber-500/60 rounded-lg shadow-2xl p-4 sm:p-5 space-y-3">
+            <div className="flex items-center gap-2 text-amber-300">
+              <Swords className="w-5 h-5" />
+              <h3 className="text-base font-bold text-white">Declare War?</h3>
+            </div>
+
+            <p className="text-sm text-slate-200 leading-relaxed">
+              Declare war on <span className="font-semibold text-white">{pendingWarConfirm.targetName}</span>?{' '}
+              Your queued attack begins automatically in{' '}
+              <span className="font-mono-num font-bold text-amber-300">
+                {pendingWarConfirm.countdownSec}s
+              </span>
+              .
+            </p>
+
+            <div className="space-y-1.5 text-xs">
+              {pendingWarConfirm.hasClaim ? (
+                <div className="px-2.5 py-1.5 rounded bg-emerald-950/60 border border-emerald-500/40 text-emerald-300">
+                  Fabricated Claim active: +10% assault force, and no global reputation penalty.
+                </div>
+              ) : (
+                <div className="px-2.5 py-1.5 rounded bg-amber-950/60 border border-amber-500/40 text-amber-200">
+                  No Fabricated Claim: declaring war costs -10 Relations globally &amp; -10 Realm Reputation.
+                </div>
+              )}
+
+              {pendingWarConfirm.isTruceBreak && (
+                <div className="px-2.5 py-1.5 rounded bg-red-950/70 border border-red-500/60 text-red-200">
+                  Breaking active Peace Truce ({Math.ceil(pendingWarConfirm.truceRemainingSec)}s left): -15 Relations globally &amp; -22 Realm Reputation.
+                </div>
+              )}
+
+              {pendingWarConfirm.defendingAllyNames.length > 0 && (
+                <div className="px-2.5 py-1.5 rounded bg-red-950/70 border border-red-500/60 text-red-200">
+                  Defensive Allies will join immediately: {pendingWarConfirm.defendingAllyNames.join(', ')}.
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={onCancelDeclareWar}
+                className="px-3.5 py-1.5 text-xs font-medium text-slate-300 border border-slate-700 rounded hover:bg-slate-800 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={onConfirmDeclareWar}
+                className="px-3.5 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-500 rounded shadow cursor-pointer"
+              >
+                Declare War ({pendingWarConfirm.countdownSec}s)
+              </button>
             </div>
           </div>
         </div>

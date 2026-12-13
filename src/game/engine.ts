@@ -14,17 +14,38 @@ import {
   TECH_TREE,
 } from '../data/simulationData';
 import { audioEngine } from './audio';
+import { PERSONALITY_EQUILIBRIUM, getPersonalityWeights } from './ai/personalities';
+import { evaluateAiTurn } from './ai/planner';
+import { createDefaultRng, createSeededRng, type Rng } from './ai/rng';
+import {
+  computeCoalitionFearScore,
+  getCoalitionTargeting,
+  hasBlockingAgreement,
+  pairKey,
+  relationKey,
+  shouldAcceptAlliance,
+  shouldAcceptPact,
+  shouldAcceptPeace,
+  shouldJoinOffensiveWar,
+} from './ai/scoring';
+import type { AiIntentAction, AiRealmMemory, AiRealmSnapshot, AiWorldSnapshot } from './ai/types';
+import { WorldSpatialCache, type WorldSpatialCacheData } from './ai/worldCache';
 import { GeneratedMap, generateRegionalMap, isGridCellInHomeland } from './maps';
+import { migrateSaveData } from './saveMigration';
 import {
   ActiveNarrativeEvent,
   AI_COLORS,
   AIPersonality,
+  ALLIANCE_BREAK_RELATION,
+  ALLIANCE_BREAK_WARNING_SEC,
+  ALLIANCE_MIN_RELATION,
   AssaultCorridor,
   BattleOddsPreview,
   CampaignSaveData,
   CampaignStage,
   Caravan,
   CivicId,
+  Coalition,
   CORRIDOR_ATTACK_BONUS,
   CORRIDOR_WIDTH,
   DEFAULT_GOD_MODE,
@@ -32,8 +53,13 @@ import {
   DifficultyConfig,
   DifficultyId,
   DiplomacyActionType,
+  DiplomacyLogCategory,
+  DiplomacyLogEntry,
+  DiplomaticAlliance,
+  DiplomaticDispatch,
   DiplomaticLedgerEntry,
   DiplomaticPact,
+  DiplomaticPairState,
   Fleet,
   FloatingCallout,
   FORT_DEFENSE_BONUS,
@@ -47,11 +73,15 @@ import {
   GRID_H,
   GRID_W,
   GrowthEra,
+  GrudgeEntry,
+  GrudgeReason,
   HudSnapshot,
   LegacyPathId,
   LegacyPathStatus,
   MapId,
   MAX_CORRIDORS_PER_REALM,
+  MAX_PLAYER_ALLIANCES,
+  MAX_PLAYER_PACTS,
   MAX_REGIMENTS_PER_REALM,
   MERCENARY_LEVY_COST,
   MERCENARY_LEVY_TROOPS,
@@ -63,9 +93,13 @@ import {
   OUTPOST_RADIUS,
   PACT_BREAK_WARNING_SEC,
   PACT_DURATION_SEC,
+  PACT_END_GRACE_SEC,
+  PACT_EXPIRY_NOTICE_SEC,
   Particle,
+  PEACE_TRUCE_SEC,
   PLAYER_COLOR,
   PolicyId,
+  QueuedAttackOrder,
   Realm,
   Regiment,
   REGIMENT_SPECS,
@@ -179,6 +213,8 @@ export class GameEngine {
     builtTown: false,
     builtFortOrPort: false,
     checkedOddsOrPact: false,
+    declaredWar: false,
+    suedForPeace: false,
   };
 
   public recentAlert: {
@@ -209,13 +245,41 @@ export class GameEngine {
   private caravanPathPrev = new Int32Array(TOTAL_CELLS);
   private caravanPathQueue = new Int32Array(TOTAL_CELLS);
   private bfsStamp = 1;
+  public rng: Rng = createDefaultRng();
+  private spatialCache = new WorldSpatialCache();
+  public aiMemory = new Map<number, AiRealmMemory>();
+  public lastAiTickMs = 0;
 
-  constructor(mapId: MapId = 'iberian_strait', difficultyId: DifficultyId = 'lord') {
+  // Phase 1-4 Diplomacy, War/Peace, Alliances, Coalitions & Reputation state
+  public relations = new Map<string, number>();
+  public claims = new Map<string, number>();
+  public grudges: GrudgeEntry[] = [];
+  public diplomaticPairs = new Map<string, DiplomaticPairState>();
+  public alliances: DiplomaticAlliance[] = [];
+  public coalitions: Coalition[] = [];
+  private coalitionCooldownUntil = new Map<number, number>();
+  public queuedOrders: QueuedAttackOrder[] = [];
+  public playerReputation = 0;
+  public diplomacyLog: DiplomacyLogEntry[] = [];
+  public diplomaticDispatchQueue: DiplomaticDispatch[] = [];
+  public recentConqueredTiles = new Map<number, number>();
+  private aiDiplomacyTimer = 0;
+  private diplomaticDispatchSeq = 1;
+  private diplomacyLogSeq = 1;
+
+  constructor(mapId: MapId = 'iberian_strait', difficultyId: DifficultyId = 'lord', seed?: number) {
     this.mapId = mapId;
     this.difficultyId = difficultyId;
     this.diffConfig = DIFFICULTIES.find((d) => d.id === difficultyId) ?? DIFFICULTIES[1];
+    if (seed !== undefined) {
+      this.rng = createSeededRng(seed);
+    }
     this.map = generateRegionalMap(mapId);
     this.startTitleDemo(mapId);
+  }
+
+  public setSeed(seed: number): void {
+    this.rng = createSeededRng(seed);
   }
 
   public getPlayer(): Realm | undefined {
@@ -295,6 +359,20 @@ export class GameEngine {
     this.regimentSeq = 1;
     this.supplyCheckAccum = 0;
     this.godMode.brush = 'NONE';
+    this.spatialCache.invalidate();
+    this.aiMemory.clear();
+    this.relations.clear();
+    this.claims.clear();
+    this.grudges = [];
+    this.diplomaticPairs.clear();
+    this.alliances = [];
+    this.coalitions = [];
+    this.coalitionCooldownUntil.clear();
+    this.queuedOrders = [];
+    this.diplomacyLog = [];
+    this.diplomaticDispatchQueue = [];
+    this.recentConqueredTiles.clear();
+    this.aiDiplomacyTimer = 0;
 
     this.milestones = {
       founded: false,
@@ -305,10 +383,13 @@ export class GameEngine {
       builtTown: false,
       builtFortOrPort: false,
       checkedOddsOrPact: false,
+      declaredWar: false,
+      suedForPeace: false,
     };
   }
 
   public startTitleDemo(mapId: MapId): void {
+    this.playerReputation = 0;
     this.resetWorld(mapId, this.difficultyId, false);
     this.phase = 'TITLE_MENU';
     const meta = getMapMeta(mapId);
@@ -318,7 +399,11 @@ export class GameEngine {
     }
   }
 
-  public startNewMatch(mapId: MapId, difficultyId: DifficultyId): void {
+  public startNewMatch(mapId: MapId, difficultyId: DifficultyId, seed?: number): void {
+    if (seed !== undefined) {
+      this.rng = createSeededRng(seed);
+    }
+    this.playerReputation = 0;
     this.resetWorld(mapId, difficultyId, false);
     this.conqueredTheaters = [];
     this.phase = 'FOUNDING';
@@ -327,7 +412,49 @@ export class GameEngine {
     this.recomputeCentroids();
   }
 
+  /**
+   * Starts a deterministic match immediately in PLAYING phase for headless simulation runs.
+   * When includePlayer is true, places the player capital on a clean land spot automatically.
+   */
+  public startHeadlessMatch(
+    mapId: MapId,
+    difficultyId: DifficultyId,
+    seed: number,
+    includePlayer = true
+  ): void {
+    this.setSeed(seed);
+    this.playerReputation = 0;
+    this.resetWorld(mapId, difficultyId, false);
+    this.conqueredTheaters = [];
+    this.phase = 'FOUNDING';
+    const meta = getMapMeta(mapId);
+    this.spawnAiRealms(meta.aiCount, meta.minorCount, includePlayer);
+    if (includePlayer) {
+      const spots = this.pickSpawnSpots(1, 14);
+      const fallbackSpot =
+        spots[0] ??
+        (() => {
+          for (let y = 6; y < this.gridH - 6; y++) {
+            for (let x = 6; x < this.gridW - 6; x++) {
+              const idx = y * this.gridW + x;
+              if (this.map.terrain[idx] !== TerrainType.Ocean && this.owner[idx] === 0) {
+                return idx;
+              }
+            }
+          }
+          return -1;
+        })();
+      if (fallbackSpot >= 0) {
+        this.foundPlayerRealm(fallbackSpot % this.gridW, (fallbackSpot / this.gridW) | 0);
+      }
+    } else {
+      this.phase = 'PLAYING';
+    }
+    this.recomputeCentroids();
+  }
+
   public startTutorial(mapId: MapId = 'iberian_strait'): void {
+    this.playerReputation = 0;
     this.resetWorld(mapId, 'squire', true);
     this.conqueredTheaters = [];
     this.phase = 'FOUNDING';
@@ -473,7 +600,7 @@ export class GameEngine {
     let attempts = 0;
     while (spots.length < count && attempts < 8500) {
       attempts++;
-      const candidate = landCells[(Math.random() * landCells.length) | 0];
+      const candidate = landCells[Math.floor(this.rng.next() * landCells.length)];
       const cx = candidate % this.gridW;
       const cy = (candidate / this.gridW) | 0;
 
@@ -537,12 +664,15 @@ export class GameEngine {
           ? 310
           : Math.round(420 * (0.85 + this.diffConfig.aiGrowthMult * 0.2));
 
+      const personality: AIPersonality = this.isTutorialMode
+        ? 'Diplomat'
+        : personalities[i % personalities.length];
       const realm: Realm = {
         id,
         name: namePool[i % namePool.length],
         isPlayer: false,
         isMinor,
-        personality: this.isTutorialMode ? 'Diplomat' : personalities[i % personalities.length],
+        personality,
         color,
         troops: startTroops,
         maxTroops: isMinor ? 1200 : 1850,
@@ -558,7 +688,7 @@ export class GameEngine {
         centroidX: sx,
         centroidY: sy,
         alive: true,
-        aiThinkTimer: 1.6 + Math.random() * 1.8,
+        aiThinkTimer: 1.6 + this.rng.next() * 1.8,
         expandCooldown: 0,
         caravansRaided: 0,
         fortsBuilt: 0,
@@ -576,9 +706,9 @@ export class GameEngine {
         completedCivics: [],
         activePolicies: ['feudal_levies'],
         relationToPlayer:
-          personalities[i % personalities.length] === 'Diplomat'
+          personality === 'Diplomat'
             ? 15
-            : personalities[i % personalities.length] === 'Expansionist'
+            : personality === 'Expansionist'
               ? -12
               : 0,
         tradeCharterSec: 0,
@@ -588,6 +718,7 @@ export class GameEngine {
       this.realms.push(realm);
       this.claimInitialPatch(realm, sx, sy, isMinor ? 1.8 : 2.3);
       this.addStructure('CAPITAL', realm.id, sx, sy);
+      this.initRelationsForRealm(realm);
     }
     this.territoryDirty = true;
   }
@@ -633,12 +764,12 @@ export class GameEngine {
       idx,
       hp: type === 'FORT' ? 160 : 100,
       maxHp: type === 'FORT' ? 160 : 100,
-      caravanTimer: 3.2 + Math.random() * 3.5,
+      caravanTimer: 3.2 + this.rng.next() * 3.5,
       townUpgrade: 'NONE',
       rallyX: null,
       rallyY: null,
       fleetCooldown: 0,
-      seaTradeTimer: 4.5 + Math.random() * 4.0,
+      seaTradeTimer: 4.5 + this.rng.next() * 4.0,
       stationedTroops,
       maxStationed: type === 'GARRISON' ? 1800 : 0,
       remainingSec: isOutpost ? outpostDur : null,
@@ -802,6 +933,7 @@ export class GameEngine {
     this.realms.unshift(player);
     this.claimInitialPatch(player, x, y, 2.6);
     this.addStructure('CAPITAL', player.id, x, y);
+    this.initRelationsForRealm(player);
     this.phase = 'PLAYING';
     this.milestones.founded = true;
     this.territoryDirty = true;
@@ -1578,7 +1710,7 @@ export class GameEngine {
       if (other.ownerId === reg.ownerId || other.unitClass !== 'CAVALRY' || other.routedTimer > 0) {
         return false;
       }
-      if (this.isPactBlockingAttack(reg.ownerId, other.ownerId)) return false;
+      if (!this.areAtWar(reg.ownerId, other.ownerId)) return false;
       const seg = pointToSegmentDist(other.x, other.y, reg.x, reg.y, bestHub!.x, bestHub!.y);
       return seg.dist < 6.5 && seg.t > 0.1 && seg.t < 0.92;
     });
@@ -1811,7 +1943,7 @@ export class GameEngine {
         const raidRange = reg.stance === 'RAID' ? 7.2 : 4.5;
         for (let ci = this.caravans.length - 1; ci >= 0; ci--) {
           const c = this.caravans[ci];
-          if (c.ownerId === reg.ownerId || this.areAllied(reg.ownerId, c.ownerId)) continue;
+          if (c.ownerId === reg.ownerId || !this.areAtWar(reg.ownerId, c.ownerId)) continue;
           if (Math.hypot(c.x - reg.x, c.y - reg.y) <= raidRange) {
             const loot = Math.round(c.goldValue * 1.15 * spec.caravanLootBonus);
             owner.gold += loot;
@@ -1837,7 +1969,7 @@ export class GameEngine {
         if (a === b) continue;
         const rb = this.regiments[b];
         if (ra.ownerId === rb.ownerId) continue;
-        if (this.isPactBlockingAttack(ra.ownerId, rb.ownerId)) continue;
+        if (!this.areAtWar(ra.ownerId, rb.ownerId)) continue;
         if (Math.hypot(ra.x - rb.x, ra.y - rb.y) <= 5.4) {
           attackersPerTarget.set(rb.id, (attackersPerTarget.get(rb.id) ?? 0) + 1);
         }
@@ -1850,7 +1982,7 @@ export class GameEngine {
       for (let b = a + 1; b < this.regiments.length; b++) {
         const rb = this.regiments[b];
         if (rb.troops <= 12 || ra.ownerId === rb.ownerId) continue;
-        if (this.isPactBlockingAttack(ra.ownerId, rb.ownerId)) continue;
+        if (!this.areAtWar(ra.ownerId, rb.ownerId)) continue;
         const dist = Math.hypot(ra.x - rb.x, ra.y - rb.y);
         if (dist > 5.4) continue;
 
@@ -1917,7 +2049,7 @@ export class GameEngine {
           rb.morale = Math.max(0, rb.morale - (dmgToB / Math.max(90, rb.troops)) * 22 * flankShockB);
         }
 
-        if (!isDemo && Math.random() < dt * 4.5) {
+        if (!isDemo && this.rng.next() < dt * 4.5) {
           this.spawnParticles((ra.x + rb.x) * 0.5, (ra.y + rb.y) * 0.5, '#F59E0B', 3);
         }
 
@@ -1963,7 +2095,7 @@ export class GameEngine {
           if (this.map.terrain[cellIdx] === TerrainType.Ocean) continue;
           const o = this.owner[cellIdx];
           if (o === attacker.id) continue;
-          if (o > 0 && this.isPactBlockingAttack(attacker.id, o)) continue;
+          if (o > 0 && !this.areAtWar(attacker.id, o)) continue;
 
           // Check Fort/Garrison piercing (boosted by Siege Engineering tech!)
           const defInfo = this.getCellDefenseMultiplier(cellIdx, o);
@@ -2020,6 +2152,10 @@ export class GameEngine {
           this.owner[cellIdx] = attacker.id;
           attacker.tileCount++;
           anyCapture = true;
+          this.recentConqueredTiles.set(attacker.id, (this.recentConqueredTiles.get(attacker.id) ?? 0) + 1);
+          if (defender) {
+            this.recordWarCasualties(attacker.id, defender.id, tileCost * 0.78, tileCost * 0.6, 1);
+          }
           this.handleTileStructureCapture(cellIdx, attacker, isDemo);
 
           if (defender && defender.tileCount <= 0 && defender.alive) {
@@ -2279,7 +2415,7 @@ export class GameEngine {
           if (this.map.terrain[cellIdx] === TerrainType.Ocean) continue;
           const o = this.owner[cellIdx];
           if (o === owner.id) continue;
-          if (o > 0 && this.isPactBlockingAttack(owner.id, o)) continue;
+          if (o > 0 && !this.areAtWar(owner.id, o)) continue;
           const d = Math.hypot(dx, dy);
           if (d < bestDist) {
             bestDist = d;
@@ -2299,8 +2435,8 @@ export class GameEngine {
 
     const targetOwnerId = this.owner[ty * this.gridW + tx];
     if (targetOwnerId === owner.id) return false;
-    if (targetOwnerId > 0 && this.isPactBlockingAttack(owner.id, targetOwnerId)) {
-      if (owner.isPlayer) this.setAlert('Target realm is protected by an active Pact.', 'crimson');
+    if (targetOwnerId > 0 && !this.areAtWar(owner.id, targetOwnerId)) {
+      if (owner.isPlayer) this.setAlert('You must be at War with that realm to launch a Garrison sortie.', 'crimson');
       return false;
     }
 
@@ -2341,13 +2477,1110 @@ export class GameEngine {
     );
   }
 
+  public getAllianceBetween(realmA: number, realmB: number): DiplomaticAlliance | undefined {
+    return this.alliances.find(
+      (a) =>
+        (a.realmA === realmA && a.realmB === realmB) ||
+        (a.realmA === realmB && a.realmB === realmA)
+    );
+  }
+
+  public hasMilitaryAlliance(realmA: number, realmB: number): boolean {
+    const al = this.getAllianceBetween(realmA, realmB);
+    return al !== undefined && al.status === 'ACTIVE';
+  }
+
+  public isSameCoalition(realmA: number, realmB: number): boolean {
+    return this.coalitions.some(
+      (c) => c.memberRealmIds.includes(realmA) && c.memberRealmIds.includes(realmB)
+    );
+  }
+
   public areAllied(realmA: number, realmB: number): boolean {
     const p = this.getPactBetween(realmA, realmB);
-    return p !== undefined && p.status === 'ACTIVE';
+    if (p !== undefined && p.status === 'ACTIVE') return true;
+    if (this.hasMilitaryAlliance(realmA, realmB)) return true;
+    return this.isSameCoalition(realmA, realmB);
   }
 
   public isPactBlockingAttack(realmA: number, realmB: number): DiplomaticPact | undefined {
     return this.getPactBetween(realmA, realmB);
+  }
+
+  public getRelation(fromId: number, toId: number): number {
+    if (fromId === toId) return 100;
+    return this.relations.get(relationKey(fromId, toId)) ?? 0;
+  }
+
+  public setRelation(fromId: number, toId: number, value: number): void {
+    if (fromId === toId) return;
+    const clamped = Math.max(-100, Math.min(100, value));
+    this.relations.set(relationKey(fromId, toId), clamped);
+    if (toId === 1) {
+      const r = this.getRealm(fromId);
+      if (r && !r.isPlayer) r.relationToPlayer = clamped;
+    }
+  }
+
+  public adjustRelation(fromId: number, toId: number, delta: number): void {
+    this.setRelation(fromId, toId, this.getRelation(fromId, toId) + delta);
+  }
+
+  private syncRealmLegacyFields(): void {
+    for (const r of this.realms) {
+      if (r.isPlayer) continue;
+      r.relationToPlayer = this.getRelation(r.id, 1);
+      r.claimFromPlayerSec = this.getClaimSec(1, r.id);
+    }
+  }
+
+  private initRelationsForRealm(newRealm: Realm): void {
+    const repBias = Math.max(-30, Math.min(25, Math.round(this.playerReputation * 0.35)));
+    for (const other of this.realms) {
+      if (other.id === newRealm.id || !other.alive) continue;
+      if (!newRealm.isPlayer) {
+        const baseToOther = PERSONALITY_EQUILIBRIUM[newRealm.personality] + (other.isPlayer ? repBias : 0);
+        this.setRelation(newRealm.id, other.id, baseToOther);
+      }
+      if (!other.isPlayer) {
+        const baseToNew = PERSONALITY_EQUILIBRIUM[other.personality] + (newRealm.isPlayer ? repBias : 0);
+        this.setRelation(other.id, newRealm.id, baseToNew);
+      }
+    }
+  }
+
+  public getClaimSec(claimerId: number, targetId: number): number {
+    return this.claims.get(relationKey(claimerId, targetId)) ?? 0;
+  }
+
+  public setClaim(claimerId: number, targetId: number, sec: number): void {
+    const k = relationKey(claimerId, targetId);
+    if (sec <= 0) this.claims.delete(k);
+    else this.claims.set(k, sec);
+    if (claimerId === 1) {
+      const r = this.getRealm(targetId);
+      if (r) r.claimFromPlayerSec = Math.max(0, sec);
+    }
+  }
+
+  public addGrudge(
+    fromRealmId: number,
+    againstRealmId: number,
+    reason: GrudgeReason,
+    severity: number,
+    durationSec = 240
+  ): void {
+    if (fromRealmId === againstRealmId) return;
+    const existing = this.grudges.find(
+      (g) => g.fromRealmId === fromRealmId && g.againstRealmId === againstRealmId && g.reason === reason
+    );
+    if (existing) {
+      existing.severity = Math.min(60, Math.max(existing.severity, severity) + severity * 0.25);
+      existing.remainingSec = Math.max(existing.remainingSec, durationSec);
+    } else {
+      this.grudges.push({
+        fromRealmId,
+        againstRealmId,
+        reason,
+        severity,
+        remainingSec: durationSec,
+      });
+    }
+  }
+
+  public getGrudgeNote(fromRealmId: number, againstRealmId: number): string | undefined {
+    let top: GrudgeEntry | null = null;
+    for (const g of this.grudges) {
+      if (g.fromRealmId === fromRealmId && g.againstRealmId === againstRealmId && g.remainingSec > 0) {
+        if (!top || g.severity > top.severity) top = g;
+      }
+    }
+    if (!top) return undefined;
+    const fromRealm = this.getRealm(fromRealmId);
+    const name = fromRealm?.name ?? 'Rival';
+    switch (top.reason) {
+      case 'CLAIM':
+        return `${name} resents your claim`;
+      case 'BETRAYAL':
+        return `${name} remembers your betrayal`;
+      case 'UNPROVOKED_WAR':
+        return `${name} condemns your unprovoked war`;
+      case 'UNREST':
+        return `${name} suspects your agents of inciting unrest`;
+      case 'CONQUEST':
+        return `${name} fears your rapid conquests`;
+      case 'BORDER_MASSING':
+        return `${name} guards against border tension`;
+    }
+  }
+
+  public getIntentNoteForPlayer(realmId: number): string | undefined {
+    const mem = this.aiMemory.get(realmId);
+    const realm = this.getRealm(realmId);
+    if (!realm || !realm.alive) return undefined;
+    const pair = this.getPairState(realmId, 1);
+    if (pair.state === 'DECLARED' && pair.declaredByRealmId === realmId) {
+      return `${realm.name} has declared war (${Math.ceil(pair.countdownSec)}s)`;
+    }
+    if (pair.state === 'WAR') {
+      return `${realm.name} is at war with you`;
+    }
+    if (this.getClaimSec(realmId, 1) > 0) {
+      return `${realm.name} holds a fabricated claim on your crown`;
+    }
+    if (mem && mem.committedTargetId === 1 && mem.posture === 'PREPARE_WAR') {
+      return `${realm.name} masses troops on your border`;
+    }
+    const coal = this.coalitions.find((c) => c.targetRealmId === 1 && c.memberRealmIds.includes(realmId));
+    if (coal) {
+      return `${realm.name} rallies in a Coalition against you`;
+    }
+    return undefined;
+  }
+
+  public getPairState(realmA: number, realmB: number): DiplomaticPairState {
+    const k = pairKey(realmA, realmB);
+    const existing = this.diplomaticPairs.get(k);
+    if (existing) return existing;
+    const a = Math.min(realmA, realmB);
+    const b = Math.max(realmA, realmB);
+    const created: DiplomaticPairState = {
+      realmA: a,
+      realmB: b,
+      state: 'PEACE',
+      declaredByRealmId: null,
+      countdownSec: 0,
+      truceRemainingSec: 0,
+      truceReason: null,
+      warDurationSec: 0,
+      warExhaustionA: 0,
+      warExhaustionB: 0,
+      hadClaimOnDeclare: false,
+      peaceOfferFromId: null,
+      peaceOfferCooldownSec: 0,
+    };
+    this.diplomaticPairs.set(k, created);
+    return created;
+  }
+
+  public areAtWar(realmA: number, realmB: number): boolean {
+    if (realmA <= 0 || realmB <= 0 || realmA === realmB) return false;
+    const pair = this.diplomaticPairs.get(pairKey(realmA, realmB));
+    return pair !== undefined && pair.state === 'WAR';
+  }
+
+  private recordWarCasualties(
+    attackerId: number,
+    defenderId: number,
+    attackerLost: number,
+    defenderLost: number,
+    tilesCaptured: number
+  ): void {
+    if (attackerId <= 0 || defenderId <= 0 || attackerId === defenderId) return;
+    const pair = this.getPairState(attackerId, defenderId);
+    if (pair.state !== 'WAR') return;
+    const atkRealm = this.getRealm(attackerId);
+    const defRealm = this.getRealm(defenderId);
+    const atkMit =
+      (pair.hadClaimOnDeclare && pair.declaredByRealmId === attackerId ? 0.65 : 1.0) *
+      (atkRealm && this.hasCivic(atkRealm, 'military_ordinances') ? 0.72 : 1.0);
+    const defMit = defRealm && this.hasCivic(defRealm, 'military_ordinances') ? 0.72 : 1.0;
+
+    const atkGain = (attackerLost / 50) * atkMit + tilesCaptured * 0.22 * atkMit;
+    const defGain = (defenderLost / 45) * defMit + tilesCaptured * 0.85 * defMit;
+
+    if (pair.realmA === attackerId) {
+      pair.warExhaustionA = Math.min(100, pair.warExhaustionA + atkGain);
+      pair.warExhaustionB = Math.min(100, pair.warExhaustionB + defGain);
+    } else {
+      pair.warExhaustionB = Math.min(100, pair.warExhaustionB + atkGain);
+      pair.warExhaustionA = Math.min(100, pair.warExhaustionA + defGain);
+    }
+  }
+
+  private isRealmVisibleToPlayerAlerts(involvedIds: number[]): boolean {
+    if (involvedIds.includes(1)) return true;
+    const spatial = this.getCachedSpatialData();
+    const playerNeighbors = spatial.neighborsByRealm.get(1);
+    for (const id of involvedIds) {
+      if (id <= 1) continue;
+      if (this.hasMilitaryAlliance(1, id)) return true;
+      if (this.getPactBetween(1, id)) return true;
+      if (playerNeighbors?.has(id)) return true;
+    }
+    return false;
+  }
+
+  public recordDiplomacyEvent(
+    category: DiplomacyLogCategory,
+    text: string,
+    involvedRealmIds: number[],
+    alertTone?: 'gold' | 'crimson' | 'emerald' | 'azure',
+    isDemo = false
+  ): void {
+    const cal = this.getCalendarInfo();
+    this.diplomacyLog.unshift({
+      id: this.diplomacyLogSeq++,
+      yearLabel: `${cal.config.shortLabel} ${cal.year}`,
+      elapsedSec: this.elapsedSec,
+      category,
+      text,
+      involvedRealmIds,
+    });
+    if (this.diplomacyLog.length > 60) {
+      this.diplomacyLog.length = 60;
+    }
+    if (!isDemo && alertTone && this.isRealmVisibleToPlayerAlerts(involvedRealmIds)) {
+      this.setAlert(text, alertTone);
+    }
+  }
+
+  public queueDiplomaticDispatch(dispatch: Omit<DiplomaticDispatch, 'uid' | 'yearLabel'>): void {
+    // Avoid duplicating pending dispatches of same kind & source realm
+    const dup = this.diplomaticDispatchQueue.some(
+      (d) =>
+        d.kind === dispatch.kind &&
+        d.sourceRealmId === dispatch.sourceRealmId &&
+        d.targetRealmId === dispatch.targetRealmId
+    );
+    if (dup) return;
+    const cal = this.getCalendarInfo();
+    this.diplomaticDispatchQueue.push({
+      ...dispatch,
+      uid: this.diplomaticDispatchSeq++,
+      yearLabel: `${cal.config.label} ${cal.year}`,
+    });
+  }
+
+  public resolveDiplomaticDispatch(uid: number, choiceId: string): boolean {
+    const idx = this.diplomaticDispatchQueue.findIndex((d) => d.uid === uid);
+    if (idx < 0) return false;
+    const dispatch = this.diplomaticDispatchQueue[idx];
+    this.diplomaticDispatchQueue.splice(idx, 1);
+
+    if (dispatch.kind === 'PEACE_OFFER') {
+      const pair = this.getPairState(dispatch.sourceRealmId, dispatch.targetRealmId);
+      pair.peaceOfferFromId = null;
+      if (choiceId === 'accept_peace') {
+        return this.signWhitePeace(dispatch.sourceRealmId, dispatch.targetRealmId);
+      }
+      pair.peaceOfferCooldownSec = 35;
+      this.setAlert('Peace offer declined — the war continues.', 'crimson');
+      return true;
+    }
+
+    if (dispatch.kind === 'PACT_RENEW') {
+      const pact = this.getPactBetween(dispatch.sourceRealmId, dispatch.targetRealmId);
+      if (choiceId === 'renew_pact' && pact && pact.status === 'ACTIVE') {
+        pact.remainingSec = PACT_DURATION_SEC;
+        pact.expiryNoticed = false;
+        const other = this.getRealm(dispatch.sourceRealmId);
+        this.adjustRelation(dispatch.sourceRealmId, 1, 10);
+        this.setAlert(`Pact with ${other?.name ?? 'partner'} renewed for 3 minutes!`, 'emerald');
+        audioEngine.playPactSigned();
+        return true;
+      }
+      this.setAlert('Pact will expire peacefully on schedule.', 'gold');
+      return true;
+    }
+
+    // AI_WARNING / COALITION_ALERT / CLAIM_WARNING
+    if (choiceId === 'prepare_pact' && dispatch.sourceRealmId > 1) {
+      return this.performDiplomacyAction(dispatch.sourceRealmId, 'FORMAL_PACT');
+    }
+    return true;
+  }
+
+  public canAttackRealm(
+    attackerId: number,
+    targetId: number
+  ): {
+    ok: boolean;
+    counterAttack?: boolean;
+    reason?: 'PACT' | 'PACT_BREAKING' | 'ALLIANCE' | 'COALITION' | 'TRUCE' | 'AT_PEACE' | 'WAR_COUNTDOWN';
+    remainingSec?: number;
+  } {
+    if (attackerId === targetId) return { ok: false };
+    const pact = this.getPactBetween(attackerId, targetId);
+    if (pact) {
+      return {
+        ok: false,
+        reason: pact.status === 'ACTIVE' ? 'PACT' : 'PACT_BREAKING',
+        remainingSec: pact.status === 'ACTIVE' ? pact.remainingSec : pact.breakCountdown,
+      };
+    }
+    const alliance = this.getAllianceBetween(attackerId, targetId);
+    if (alliance) {
+      return {
+        ok: false,
+        reason: 'ALLIANCE',
+        remainingSec: alliance.status === 'BREAKING' ? alliance.breakCountdown : undefined,
+      };
+    }
+    if (this.isSameCoalition(attackerId, targetId)) {
+      return { ok: false, reason: 'COALITION' };
+    }
+
+    const pair = this.getPairState(attackerId, targetId);
+    if (pair.state === 'WAR') return { ok: true };
+    if (pair.state === 'DECLARED') {
+      if (pair.declaredByRealmId === targetId) {
+        return { ok: true, counterAttack: true };
+      }
+      return { ok: false, reason: 'WAR_COUNTDOWN', remainingSec: pair.countdownSec };
+    }
+    if (pair.state === 'TRUCE') {
+      return { ok: false, reason: 'TRUCE', remainingSec: pair.truceRemainingSec };
+    }
+    return { ok: false, reason: 'AT_PEACE' };
+  }
+
+  public inspectPlayerAttackIntent(
+    targetX: number,
+    targetY: number,
+    dragStart?: { x: number; y: number } | null
+  ): {
+    status: 'READY' | 'NEEDS_WAR_DECLARATION' | 'BLOCKED' | 'INVALID';
+    resolvedX?: number;
+    resolvedY?: number;
+    targetRealmId?: number;
+    targetName?: string;
+    countdownSec?: number;
+    hasClaim?: boolean;
+    isTruceBreak?: boolean;
+    truceRemainingSec?: number;
+    defendingAllyNames?: string[];
+    blockReason?: string;
+  } {
+    const player = this.getPlayer();
+    if (!player || !player.alive) return { status: 'INVALID' };
+    const resolved = this.resolveAttackTarget(player.id, targetX, targetY, dragStart);
+    if (!resolved) return { status: 'INVALID' };
+    const idx = resolved.y * this.gridW + resolved.x;
+    const targetOwnerId = this.owner[idx];
+    if (targetOwnerId === player.id) return { status: 'INVALID' };
+    if (targetOwnerId === 0) {
+      return { status: 'READY', resolvedX: resolved.x, resolvedY: resolved.y, targetRealmId: 0 };
+    }
+
+    const target = this.getRealm(targetOwnerId);
+    if (!target || !target.alive) return { status: 'INVALID' };
+
+    const check = this.canAttackRealm(player.id, targetOwnerId);
+    if (check.ok) {
+      return {
+        status: 'READY',
+        resolvedX: resolved.x,
+        resolvedY: resolved.y,
+        targetRealmId: targetOwnerId,
+        targetName: target.name,
+      };
+    }
+
+    if (check.reason === 'PACT') {
+      return {
+        status: 'BLOCKED',
+        targetRealmId: targetOwnerId,
+        targetName: target.name,
+        blockReason: `Active Pact with ${target.name}. Break it first (${PACT_BREAK_WARNING_SEC}s warning + ${PACT_END_GRACE_SEC}s grace).`,
+      };
+    }
+    if (check.reason === 'PACT_BREAKING') {
+      return {
+        status: 'BLOCKED',
+        targetRealmId: targetOwnerId,
+        targetName: target.name,
+        blockReason: `Pact with ${target.name} breaking — ${Math.ceil(check.remainingSec ?? 0)}s left.`,
+      };
+    }
+    if (check.reason === 'ALLIANCE') {
+      return {
+        status: 'BLOCKED',
+        targetRealmId: targetOwnerId,
+        targetName: target.name,
+        blockReason: `Allied with ${target.name}. Break your Alliance first.`,
+      };
+    }
+    if (check.reason === 'COALITION') {
+      return {
+        status: 'BLOCKED',
+        targetRealmId: targetOwnerId,
+        targetName: target.name,
+        blockReason: `Cannot attack Coalition partner ${target.name}.`,
+      };
+    }
+    if (check.reason === 'WAR_COUNTDOWN') {
+      return {
+        status: 'BLOCKED',
+        targetRealmId: targetOwnerId,
+        targetName: target.name,
+        blockReason: `War declared on ${target.name} — hostilities begin in ${Math.ceil(check.remainingSec ?? 0)}s.`,
+      };
+    }
+
+    const pair = this.getPairState(player.id, targetOwnerId);
+    if (check.reason === 'TRUCE' && pair.truceReason === 'PACT_ENDED') {
+      return {
+        status: 'BLOCKED',
+        targetRealmId: targetOwnerId,
+        targetName: target.name,
+        blockReason: `Post-pact truce active with ${target.name} (${Math.ceil(pair.truceRemainingSec)}s remaining).`,
+      };
+    }
+
+    const frontier = this.findBorderCells(player.id, targetOwnerId);
+    if (frontier.length === 0) {
+      return {
+        status: 'BLOCKED',
+        targetRealmId: targetOwnerId,
+        targetName: target.name,
+        blockReason: 'No land border here. Build a Coastal Port (8) to launch a naval fleet!',
+      };
+    }
+
+    const defendingAllyNames = this.alliances
+      .filter(
+        (a) =>
+          a.status === 'ACTIVE' &&
+          (a.realmA === targetOwnerId || a.realmB === targetOwnerId)
+      )
+      .map((a) => (a.realmA === targetOwnerId ? a.realmB : a.realmA))
+      .filter((allyId) => allyId !== player.id && !this.areAllied(allyId, player.id))
+      .map((allyId) => this.getRealm(allyId)?.name)
+      .filter((n): n is string => Boolean(n));
+
+    return {
+      status: 'NEEDS_WAR_DECLARATION',
+      resolvedX: resolved.x,
+      resolvedY: resolved.y,
+      targetRealmId: targetOwnerId,
+      targetName: target.name,
+      countdownSec: this.diffConfig.warDeclareCountdownSec,
+      hasClaim: this.getClaimSec(player.id, targetOwnerId) > 0,
+      isTruceBreak: check.reason === 'TRUCE',
+      truceRemainingSec: check.reason === 'TRUCE' ? pair.truceRemainingSec : 0,
+      defendingAllyNames,
+    };
+  }
+
+  private escalateCounterAttackToWar(attackerId: number, targetId: number, isDemo = false): void {
+    const pair = this.getPairState(attackerId, targetId);
+    if (pair.state === 'DECLARED' && pair.declaredByRealmId === targetId) {
+      this.onWarActivated(pair, isDemo);
+    }
+  }
+
+  public declareWar(
+    attackerId: number,
+    targetId: number,
+    queuedOrder?: Omit<QueuedAttackOrder, 'attackerId' | 'targetRealmId'>,
+    allowTruceBreak = false,
+    isDemo = false,
+    skipCountdown = false
+  ): boolean {
+    const attacker = this.getRealm(attackerId);
+    const target = this.getRealm(targetId);
+    if (!attacker || !attacker.alive || !target || !target.alive || attackerId === targetId) {
+      return false;
+    }
+    if (this.isTutorialMode && !attacker.isPlayer) return false;
+    if (!isDemo && !attacker.isPlayer && target.isPlayer && this.elapsedSec < this.diffConfig.earlyGraceSec) {
+      return false;
+    }
+    if (this.getPactBetween(attackerId, targetId) || this.getAllianceBetween(attackerId, targetId)) {
+      return false;
+    }
+    if (this.isSameCoalition(attackerId, targetId)) return false;
+
+    const pair = this.getPairState(attackerId, targetId);
+    if (pair.state === 'WAR') return false;
+    if (pair.state === 'DECLARED') {
+      if (pair.declaredByRealmId === targetId) {
+        this.escalateCounterAttackToWar(attackerId, targetId, isDemo);
+        return true;
+      }
+      return false;
+    }
+    if (pair.state === 'TRUCE') {
+      if (pair.truceReason === 'PACT_ENDED') {
+        if (attacker.isPlayer) {
+          this.setAlert(
+            `Cannot attack ${target.name} during the ${Math.ceil(pair.truceRemainingSec)}s post-pact grace period.`,
+            'crimson'
+          );
+        }
+        return false;
+      }
+      if (!allowTruceBreak || !attacker.isPlayer) {
+        if (attacker.isPlayer) {
+          this.setAlert(
+            `Peace truce with ${target.name} lasts ${Math.ceil(pair.truceRemainingSec)}s more.`,
+            'gold'
+          );
+        }
+        return false;
+      }
+    }
+
+    const hadClaim = this.getClaimSec(attackerId, targetId) > 0;
+    const isTruceBreak = pair.state === 'TRUCE';
+    if (!isDemo && !skipCountdown) {
+      if (!hadClaim) {
+        for (const r of this.realms) {
+          if (r.alive && !r.isPlayer && r.id !== attackerId) {
+            this.adjustRelation(r.id, attackerId, -10);
+          }
+        }
+        if (attacker.isPlayer) {
+          this.playerReputation = Math.max(-100, this.playerReputation - 10);
+        }
+      }
+      if (isTruceBreak) {
+        for (const r of this.realms) {
+          if (r.alive && !r.isPlayer && r.id !== attackerId) {
+            this.adjustRelation(r.id, attackerId, -15);
+          }
+        }
+        if (attacker.isPlayer) {
+          this.playerReputation = Math.max(-100, this.playerReputation - 22);
+        }
+      }
+      this.adjustRelation(targetId, attackerId, -28);
+      this.addGrudge(targetId, attackerId, 'UNPROVOKED_WAR', hadClaim ? 12 : 24, 300);
+    }
+
+    const countdown = skipCountdown
+      ? 0
+      : isDemo
+        ? 3.5
+        : this.diffConfig.warDeclareCountdownSec;
+
+    pair.declaredByRealmId = attackerId;
+    pair.hadClaimOnDeclare = hadClaim;
+    pair.warDurationSec = 0;
+    pair.warExhaustionA = 0;
+    pair.warExhaustionB = 0;
+    pair.truceRemainingSec = 0;
+    pair.truceReason = null;
+    pair.peaceOfferFromId = null;
+    pair.countdownSec = countdown;
+    pair.state = skipCountdown ? 'WAR' : 'DECLARED';
+
+    if (!skipCountdown && queuedOrder) {
+      this.queuedOrders = this.queuedOrders.filter(
+        (q) => !(q.attackerId === attackerId && q.targetRealmId === targetId)
+      );
+      this.queuedOrders.push({
+        attackerId,
+        targetRealmId: targetId,
+        targetX: queuedOrder.targetX,
+        targetY: queuedOrder.targetY,
+        allocationPct: queuedOrder.allocationPct,
+        isFocused: queuedOrder.isFocused,
+      });
+    }
+
+    if (attacker.isPlayer) {
+      this.milestones.declaredWar = true;
+    }
+
+    if (skipCountdown) {
+      this.onWarActivated(pair, isDemo, true);
+    } else {
+      const msg = target.isPlayer
+        ? `WAR DECLARED: ${attacker.name} will open hostilities in ${Math.ceil(countdown)}s!`
+        : `${attacker.name} declared war on ${target.name} (${Math.ceil(countdown)}s countdown).`;
+      this.recordDiplomacyEvent('WAR', msg, [attackerId, targetId], target.isPlayer ? 'crimson' : 'gold', isDemo);
+      if (!isDemo && target.isPlayer) {
+        this.addCallout(attacker.centroidX, attacker.centroidY, `WAR IN ${Math.ceil(countdown)}s`, '#EF4444');
+        audioEngine.playBetrayalHorn();
+      } else if (!isDemo && attacker.isPlayer) {
+        this.addCallout(target.centroidX, target.centroidY, `WAR DECLARED (${Math.ceil(countdown)}s)`, '#F59E0B');
+        audioEngine.playOrderAttack();
+      }
+    }
+
+    return true;
+  }
+
+  private onWarActivated(pair: DiplomaticPairState, isDemo: boolean, suppressDefensiveAllies = false): void {
+    pair.state = 'WAR';
+    pair.countdownSec = 0;
+    const attackerId = pair.declaredByRealmId ?? pair.realmA;
+    const defenderId = attackerId === pair.realmA ? pair.realmB : pair.realmA;
+    const attacker = this.getRealm(attackerId);
+    const defender = this.getRealm(defenderId);
+
+    if (attacker && defender) {
+      const msg =
+        defender.isPlayer
+          ? `${attacker.name}'s war countdown finished — borders are at WAR!`
+          : `${attacker.name} and ${defender.name} are now at WAR!`;
+      this.recordDiplomacyEvent(
+        'WAR',
+        msg,
+        [attackerId, defenderId],
+        defender.isPlayer || attacker.isPlayer ? 'crimson' : 'gold',
+        isDemo
+      );
+    }
+
+    // Execute queued orders awaiting this war activation
+    for (let i = this.queuedOrders.length - 1; i >= 0; i--) {
+      const q = this.queuedOrders[i];
+      if (
+        (q.attackerId === pair.realmA && q.targetRealmId === pair.realmB) ||
+        (q.attackerId === pair.realmB && q.targetRealmId === pair.realmA)
+      ) {
+        this.queuedOrders.splice(i, 1);
+        this.launchAttack(q.attackerId, q.targetX, q.targetY, q.allocationPct, q.isFocused);
+      }
+    }
+
+    // Defensive alliances auto-join immediately without countdown (single hop, no cascade)
+    if (!suppressDefensiveAllies && attacker && attacker.alive && defender && defender.alive) {
+      const activeAllies = this.alliances
+        .filter(
+          (a) =>
+            a.status === 'ACTIVE' &&
+            (a.realmA === defenderId || a.realmB === defenderId)
+        )
+        .map((a) => (a.realmA === defenderId ? a.realmB : a.realmA));
+
+      for (const allyId of activeAllies) {
+        if (allyId === attackerId) continue;
+        if (this.isTutorialMode && attacker.isPlayer) continue;
+        if (this.getPactBetween(allyId, attackerId) || this.getAllianceBetween(allyId, attackerId)) {
+          continue;
+        }
+        const ally = this.getRealm(allyId);
+        if (!ally || !ally.alive) continue;
+        const allyPair = this.getPairState(allyId, attackerId);
+        if (allyPair.state === 'WAR' || allyPair.state === 'TRUCE') continue;
+
+        allyPair.state = 'WAR';
+        allyPair.declaredByRealmId = allyId;
+        allyPair.countdownSec = 0;
+        allyPair.warDurationSec = 0;
+        allyPair.warExhaustionA = 0;
+        allyPair.warExhaustionB = 0;
+
+        if (allyId === 1) {
+          this.playerReputation = Math.min(100, this.playerReputation + 8);
+        }
+        this.recordDiplomacyEvent(
+          'ALLIANCE',
+          `${ally.name} honors defensive alliance with ${defender.name} and enters WAR against ${attacker.name}!`,
+          [allyId, defenderId, attackerId],
+          allyId === 1 || attackerId === 1 || defenderId === 1 ? 'crimson' : 'azure',
+          isDemo
+        );
+      }
+    }
+  }
+
+  public signWhitePeace(realmAId: number, realmBId: number, isDemo = false): boolean {
+    const a = this.getRealm(realmAId);
+    const b = this.getRealm(realmBId);
+    const pair = this.getPairState(realmAId, realmBId);
+    if (pair.state !== 'WAR' && pair.state !== 'DECLARED') return false;
+
+    for (let i = this.offensives.length - 1; i >= 0; i--) {
+      const o = this.offensives[i];
+      if (
+        (o.attackerId === realmAId && o.targetOwnerId === realmBId) ||
+        (o.attackerId === realmBId && o.targetOwnerId === realmAId)
+      ) {
+        const atk = this.getRealm(o.attackerId);
+        if (atk && atk.alive) {
+          atk.troops = Math.min(atk.maxTroops, atk.troops + o.troopsRemaining);
+        }
+        this.offensives.splice(i, 1);
+      }
+    }
+
+    this.queuedOrders = this.queuedOrders.filter(
+      (q) =>
+        !(
+          (q.attackerId === realmAId && q.targetRealmId === realmBId) ||
+          (q.attackerId === realmBId && q.targetRealmId === realmAId)
+        )
+    );
+
+    this.diplomaticDispatchQueue = this.diplomaticDispatchQueue.filter(
+      (d) =>
+        !(
+          d.kind === 'PEACE_OFFER' &&
+          ((d.sourceRealmId === realmAId && d.targetRealmId === realmBId) ||
+            (d.sourceRealmId === realmBId && d.targetRealmId === realmAId))
+        )
+    );
+
+    pair.state = 'TRUCE';
+    pair.truceRemainingSec = PEACE_TRUCE_SEC;
+    pair.truceReason = 'PEACE';
+    pair.countdownSec = 0;
+    pair.warDurationSec = 0;
+    pair.warExhaustionA = 0;
+    pair.warExhaustionB = 0;
+    pair.peaceOfferFromId = null;
+    pair.peaceOfferCooldownSec = 25;
+
+    if (realmAId === 1 || realmBId === 1) {
+      this.milestones.suedForPeace = true;
+    }
+
+    // Separate peace removes a coalition member from any coalition targeting the other side
+    for (let ci = this.coalitions.length - 1; ci >= 0; ci--) {
+      const c = this.coalitions[ci];
+      if (c.targetRealmId === realmAId && c.memberRealmIds.includes(realmBId)) {
+        c.memberRealmIds = c.memberRealmIds.filter((m) => m !== realmBId);
+      } else if (c.targetRealmId === realmBId && c.memberRealmIds.includes(realmAId)) {
+        c.memberRealmIds = c.memberRealmIds.filter((m) => m !== realmAId);
+      }
+      if (c.memberRealmIds.length < 2) {
+        this.coalitions.splice(ci, 1);
+      }
+    }
+
+    if (a && b) {
+      this.recordDiplomacyEvent(
+        'PEACE',
+        `${a.name} and ${b.name} signed a White Peace (${PEACE_TRUCE_SEC}s truce).`,
+        [realmAId, realmBId],
+        'emerald',
+        isDemo
+      );
+      if (!isDemo && (a.isPlayer || b.isPlayer)) {
+        audioEngine.playPactSigned();
+      }
+    }
+    return true;
+  }
+
+  public formAlliance(proposerId: number, targetId: number, isDemo = false): boolean {
+    const proposer = this.getRealm(proposerId);
+    const target = this.getRealm(targetId);
+    if (!proposer || !proposer.alive || !target || !target.alive || proposerId === targetId) {
+      return false;
+    }
+    if (this.getAllianceBetween(proposerId, targetId)) return false;
+    if (this.areAtWar(proposerId, targetId)) return false;
+
+    const propCount = this.alliances.filter(
+      (a) => a.realmA === proposerId || a.realmB === proposerId
+    ).length;
+    const targetCount = this.alliances.filter(
+      (a) => a.realmA === targetId || a.realmB === targetId
+    ).length;
+    if (propCount >= MAX_PLAYER_ALLIANCES || targetCount >= MAX_PLAYER_ALLIANCES) {
+      if (proposer.isPlayer) {
+        this.setAlert(`Maximum ${MAX_PLAYER_ALLIANCES} military alliances allowed.`, 'gold');
+      }
+      return false;
+    }
+
+    // Remove any existing pact cleanly since an Alliance supersedes it with non-aggression
+    this.pacts = this.pacts.filter(
+      (p) =>
+        !(
+          (p.realmA === proposerId && p.realmB === targetId) ||
+          (p.realmA === targetId && p.realmB === proposerId)
+        )
+    );
+
+    this.alliances.push({
+      id: this.nextId++,
+      realmA: Math.min(proposerId, targetId),
+      realmB: Math.max(proposerId, targetId),
+      status: 'ACTIVE',
+      breakCountdown: 0,
+      brokenByRealmId: null,
+      formedAtSec: this.elapsedSec,
+    });
+    this.adjustRelation(targetId, proposerId, 18);
+    this.adjustRelation(proposerId, targetId, 18);
+    this.territoryDirty = true;
+
+    this.recordDiplomacyEvent(
+      'ALLIANCE',
+      `${proposer.name} and ${target.name} forged a Military Alliance!`,
+      [proposerId, targetId],
+      'emerald',
+      isDemo
+    );
+    if (!isDemo && (proposer.isPlayer || target.isPlayer)) {
+      audioEngine.playPactSigned();
+    }
+    return true;
+  }
+
+  public breakAllianceById(allianceId: number, breakerId = 1, isDemo = false): boolean {
+    const al = this.alliances.find((a) => a.id === allianceId);
+    if (!al || al.status !== 'ACTIVE') return false;
+    al.status = 'BREAKING';
+    al.breakCountdown = ALLIANCE_BREAK_WARNING_SEC;
+    al.brokenByRealmId = breakerId;
+    const otherId = al.realmA === breakerId ? al.realmB : al.realmA;
+    const breaker = this.getRealm(breakerId);
+    const other = this.getRealm(otherId);
+    this.territoryDirty = true;
+
+    if (!isDemo) {
+      for (const r of this.realms) {
+        if (r.alive && !r.isPlayer && r.id !== breakerId) {
+          this.adjustRelation(r.id, breakerId, -18);
+        }
+      }
+      this.addGrudge(otherId, breakerId, 'BETRAYAL', 32, 300);
+      if (breakerId === 1) {
+        this.playerReputation = Math.max(-100, this.playerReputation - 20);
+      }
+      this.recordDiplomacyEvent(
+        'ALLIANCE',
+        `${breaker?.name ?? 'Realm'} is breaking their Alliance with ${other?.name ?? 'ally'} (${ALLIANCE_BREAK_WARNING_SEC}s notice)!`,
+        [breakerId, otherId],
+        'crimson',
+        isDemo
+      );
+      if (breakerId === 1 || otherId === 1) audioEngine.playBetrayalHorn();
+    }
+    return true;
+  }
+
+  public callAllyToOffensiveWar(playerId: number, allyId: number, enemyId: number): boolean {
+    const player = this.getPlayer();
+    const ally = this.getRealm(allyId);
+    const enemy = this.getRealm(enemyId);
+    if (!player || !ally || !enemy || !ally.alive || !enemy.alive) return false;
+    if (!this.hasMilitaryAlliance(playerId, allyId)) {
+      this.setAlert(`No active Military Alliance with ${ally.name}.`, 'crimson');
+      return false;
+    }
+    if (!this.areAtWar(playerId, enemyId)) {
+      this.setAlert(`You must already be at war with ${enemy.name} to call allies.`, 'crimson');
+      return false;
+    }
+    const cost = DIPLOMACY_ACTION_COSTS.CALL_ALLY_OFFENSIVE;
+    const freeInf = this.godMode.infiniteGold;
+    if (!freeInf && player.influence < cost) {
+      this.setAlert(`Calling an ally to offense costs ${cost} Influence.`, 'crimson');
+      return false;
+    }
+
+    const snap = this.buildAiSnapshot(false);
+    const allySnap = snap.realmsById.get(allyId);
+    const enemySnap = snap.realmsById.get(enemyId);
+    if (!allySnap || !enemySnap) return false;
+
+    if (!shouldJoinOffensiveWar(snap, allySnap, enemySnap, this.godMode.forceAcceptPacts)) {
+      this.setAlert(`${ally.name} declined to join the offensive against ${enemy.name}.`, 'crimson');
+      return false;
+    }
+
+    if (!freeInf) player.influence -= cost;
+    // Allies joining an offensive MUST declare with normal countdown
+    const ok = this.declareWar(allyId, enemyId, undefined, false, false, false);
+    if (ok) {
+      this.setAlert(`${ally.name} answered your Call to Arms against ${enemy.name}!`, 'emerald');
+      audioEngine.playOrderAttack();
+    }
+    return ok;
+  }
+
+  private updateDiplomaticPairs(dt: number, isDemo: boolean): void {
+    for (const pair of this.diplomaticPairs.values()) {
+      if (pair.peaceOfferCooldownSec > 0) {
+        pair.peaceOfferCooldownSec = Math.max(0, pair.peaceOfferCooldownSec - dt);
+      }
+
+      if (pair.state === 'DECLARED') {
+        pair.countdownSec -= dt;
+        if (pair.countdownSec <= 0) {
+          this.onWarActivated(pair, isDemo);
+        }
+      } else if (pair.state === 'TRUCE') {
+        pair.truceRemainingSec -= dt;
+        if (pair.truceRemainingSec <= 0) {
+          pair.state = 'PEACE';
+          pair.truceRemainingSec = 0;
+          pair.truceReason = null;
+          pair.declaredByRealmId = null;
+        }
+      } else if (pair.state === 'WAR') {
+        pair.warDurationSec += dt;
+        const realmA = this.getRealm(pair.realmA);
+        const realmB = this.getRealm(pair.realmB);
+        if (!realmA || !realmA.alive || !realmB || !realmB.alive) {
+          pair.state = 'PEACE';
+          continue;
+        }
+        const mitA =
+          (pair.hadClaimOnDeclare && pair.declaredByRealmId === pair.realmA ? 0.65 : 1.0) *
+          (this.hasCivic(realmA, 'military_ordinances') ? 0.72 : 1.0);
+        const mitB =
+          (pair.hadClaimOnDeclare && pair.declaredByRealmId === pair.realmB ? 0.65 : 1.0) *
+          (this.hasCivic(realmB, 'military_ordinances') ? 0.72 : 1.0);
+        pair.warExhaustionA = Math.min(100, pair.warExhaustionA + 0.26 * mitA * dt);
+        pair.warExhaustionB = Math.min(100, pair.warExhaustionB + 0.26 * mitB * dt);
+      }
+    }
+  }
+
+  private updateAlliances(dt: number, isDemo: boolean): void {
+    for (let i = this.alliances.length - 1; i >= 0; i--) {
+      const al = this.alliances[i];
+      const ra = this.getRealm(al.realmA);
+      const rb = this.getRealm(al.realmB);
+      if (!ra || !ra.alive || !rb || !rb.alive) {
+        this.alliances.splice(i, 1);
+        this.territoryDirty = true;
+        continue;
+      }
+      if (al.status === 'ACTIVE') {
+        const minRel = Math.min(this.getRelation(al.realmA, al.realmB), this.getRelation(al.realmB, al.realmA));
+        if (minRel < ALLIANCE_BREAK_RELATION) {
+          al.status = 'BREAKING';
+          al.breakCountdown = ALLIANCE_BREAK_WARNING_SEC;
+          al.brokenByRealmId = this.getRelation(al.realmA, al.realmB) < this.getRelation(al.realmB, al.realmA)
+            ? al.realmA
+            : al.realmB;
+          this.territoryDirty = true;
+          this.recordDiplomacyEvent(
+            'ALLIANCE',
+            `Alliance between ${ra.name} and ${rb.name} is fracturing (${ALLIANCE_BREAK_WARNING_SEC}s notice)!`,
+            [al.realmA, al.realmB],
+            'crimson',
+            isDemo
+          );
+        }
+      } else {
+        al.breakCountdown -= dt;
+        if (al.breakCountdown <= 0) {
+          const pair = this.getPairState(al.realmA, al.realmB);
+          pair.state = 'TRUCE';
+          pair.truceRemainingSec = PACT_END_GRACE_SEC;
+          pair.truceReason = 'PACT_ENDED';
+          this.alliances.splice(i, 1);
+          this.territoryDirty = true;
+          this.recordDiplomacyEvent(
+            'ALLIANCE',
+            `Alliance between ${ra.name} and ${rb.name} has dissolved (${PACT_END_GRACE_SEC}s grace truce).`,
+            [al.realmA, al.realmB],
+            'gold',
+            isDemo
+          );
+        }
+      }
+    }
+  }
+
+  private updateCoalitions(isDemo: boolean): void {
+    const snap = this.buildAiSnapshot(isDemo);
+
+    // 1. Dissolve or prune existing coalitions
+    for (let i = this.coalitions.length - 1; i >= 0; i--) {
+      const c = this.coalitions[i];
+      const target = this.getRealm(c.targetRealmId);
+      const threat = snap.threatScores.get(c.targetRealmId) ?? 0;
+      c.threatScore = threat;
+
+      c.memberRealmIds = c.memberRealmIds.filter((mid) => {
+        const m = this.getRealm(mid);
+        if (!m || !m.alive || mid === c.targetRealmId) return false;
+        if (this.getPactBetween(mid, c.targetRealmId) || this.getAllianceBetween(mid, c.targetRealmId)) {
+          return false;
+        }
+        return true;
+      });
+
+      if (!target || !target.alive || threat < 32 || c.memberRealmIds.length < 2) {
+        this.coalitions.splice(i, 1);
+        this.coalitionCooldownUntil.set(c.targetRealmId, this.elapsedSec + 75);
+        this.recordDiplomacyEvent(
+          'COALITION',
+          `Coalition against ${target?.name ?? 'rival'} has disbanded.`,
+          [c.targetRealmId, ...c.memberRealmIds],
+          'gold',
+          isDemo
+        );
+      }
+    }
+
+    // 2. Join or form coalitions against high-threat realms
+    for (const target of snap.realms) {
+      if (!target.alive) continue;
+      if (target.isPlayer && this.isTutorialMode) continue;
+      const threat = snap.threatScores.get(target.id) ?? 0;
+      if (threat < 52) continue;
+
+      const existing = this.coalitions.find((c) => c.targetRealmId === target.id);
+      if (existing) {
+        for (const cand of snap.realms) {
+          if (cand.isPlayer || !cand.alive || existing.memberRealmIds.includes(cand.id)) continue;
+          if (computeCoalitionFearScore(snap, cand, target) >= 24) {
+            existing.memberRealmIds.push(cand.id);
+          }
+        }
+        continue;
+      }
+
+      if (this.elapsedSec < (this.coalitionCooldownUntil.get(target.id) ?? 0)) {
+        continue;
+      }
+
+      const fearful: Array<{ id: number; score: number; isDiplomat: boolean }> = [];
+      for (const cand of snap.realms) {
+        if (cand.isPlayer || !cand.alive || cand.id === target.id) continue;
+        const fScore = computeCoalitionFearScore(snap, cand, target);
+        if (fScore >= 18) {
+          fearful.push({ id: cand.id, score: fScore, isDiplomat: cand.personality === 'Diplomat' });
+        }
+      }
+      if (fearful.length >= 2) {
+        fearful.sort((a, b) => {
+          if (a.isDiplomat !== b.isDiplomat) return a.isDiplomat ? -1 : 1;
+          return b.score - a.score;
+        });
+        const memberIds = fearful.slice(0, 6).map((f) => f.id);
+        const leader = this.getRealm(memberIds[0]);
+        const newCoal: Coalition = {
+          id: this.nextId++,
+          targetRealmId: target.id,
+          leaderRealmId: memberIds[0],
+          memberRealmIds: memberIds,
+          formedAtSec: this.elapsedSec,
+          threatScore: threat,
+          announced: true,
+        };
+        this.coalitions.push(newCoal);
+        const memberNames = memberIds
+          .map((id) => this.getRealm(id)?.name)
+          .filter((n): n is string => Boolean(n))
+          .join(', ');
+        this.recordDiplomacyEvent(
+          'COALITION',
+          `COALITION FORMED: ${memberNames} banded together against ${target.name}!`,
+          [target.id, ...memberIds],
+          target.isPlayer ? 'crimson' : 'gold',
+          isDemo
+        );
+        if (!isDemo && target.isPlayer) {
+          this.queueDiplomaticDispatch({
+            kind: 'COALITION_ALERT',
+            sourceRealmId: memberIds[0],
+            targetRealmId: 1,
+            title: 'Grand Coalition Formed Against You',
+            subtitle: `${leader?.name ?? 'Rivals'} Rally Neighboring Realms`,
+            body: `${memberNames} have formed a defensive coalition in response to your growing realm threat. Each member must still declare war separately before attacking.`,
+            choices: [
+              { id: 'acknowledge', label: 'Acknowledge Dispatch', effectText: 'Stay alert on threatened borders' },
+            ],
+          });
+          audioEngine.playBetrayalHorn();
+        }
+      }
+    }
   }
 
   public recomputeFortAura(): void {
@@ -2550,6 +3783,40 @@ export class GameEngine {
       this.milestones.checkedOddsOrPact = true;
     }
 
+    const alliance = this.getAllianceBetween(player.id, defender.id);
+    if (alliance) {
+      return {
+        valid: true,
+        targetX,
+        targetY,
+        targetOwnerId: defender.id,
+        targetName: defender.name,
+        committedTroops,
+        defenderLocalStrength: Math.round(defender.troops),
+        terrain,
+        terrainLabel: TERRAIN_INFO[terrain].label,
+        terrainDefensePct: terrainPct,
+        fortDefensePct: fortPct,
+        garrisonTroopsBlocking: 0,
+        enemyRegimentTroops: 0,
+        attackerCorridorBonusPct,
+        attackerOutpostBonusPct,
+        totalDefenseMult,
+        verdict: 'ALLIANCE',
+        estimatedRatioText:
+          alliance.status === 'ACTIVE'
+            ? 'Allied Realm'
+            : `Breaking ${Math.ceil(alliance.breakCountdown)}s`,
+        borderContactCount,
+        canRaidCaravan: false,
+        isAllied: true,
+        pactWarningText:
+          alliance.status === 'ACTIVE'
+            ? 'Military Ally — mutual defense & trade'
+            : `Alliance breaking — ${Math.ceil(alliance.breakCountdown)}s notice`,
+      };
+    }
+
     const pact = this.isPactBlockingAttack(player.id, defender.id);
     if (pact) {
       return {
@@ -2572,15 +3839,91 @@ export class GameEngine {
         verdict: pact.status === 'ACTIVE' ? 'ALLY_PACT' : 'PACT_BREAKING',
         estimatedRatioText:
           pact.status === 'ACTIVE'
-            ? `Truce ${Math.ceil(pact.remainingSec)}s`
-            : `Hostile in ${Math.ceil(pact.breakCountdown)}s`,
+            ? `Pact ${Math.ceil(pact.remainingSec)}s`
+            : `Ends in ${Math.ceil(pact.breakCountdown)}s`,
         borderContactCount,
         canRaidCaravan: false,
         pactWarningText:
           pact.status === 'ACTIVE'
-            ? 'Active Pact — select Pact (9) to break with 12s warning'
-            : `Betrayal notice active — border opens in ${Math.ceil(pact.breakCountdown)}s`,
+            ? `Active Pact — select Pact (9) to break (${PACT_BREAK_WARNING_SEC}s warning)`
+            : `Pact breaking — ${PACT_END_GRACE_SEC}s grace truce follows (${Math.ceil(pact.breakCountdown)}s left)`,
       };
+    }
+
+    if (targetOwnerId > 0) {
+      const check = this.canAttackRealm(player.id, targetOwnerId);
+      if (!check.ok && !check.counterAttack) {
+        if (check.reason === 'AT_PEACE' || check.reason === 'TRUCE') {
+          const pair = this.getPairState(player.id, targetOwnerId);
+          return {
+            valid: true,
+            targetX,
+            targetY,
+            targetOwnerId: defender.id,
+            targetName: defender.name,
+            committedTroops,
+            defenderLocalStrength: Math.round(defender.troops),
+            terrain,
+            terrainLabel: TERRAIN_INFO[terrain].label,
+            terrainDefensePct: terrainPct,
+            fortDefensePct: fortPct,
+            garrisonTroopsBlocking: 0,
+            enemyRegimentTroops: 0,
+            attackerCorridorBonusPct,
+            attackerOutpostBonusPct,
+            totalDefenseMult,
+            verdict: check.reason === 'TRUCE' ? 'TRUCE' : 'PEACE_CONFIRM',
+            estimatedRatioText:
+              check.reason === 'TRUCE'
+                ? `Truce ${Math.ceil(pair.truceRemainingSec)}s`
+                : `War Declare ${this.diffConfig.warDeclareCountdownSec}s`,
+            borderContactCount,
+            canRaidCaravan: false,
+            diplomaticState: pair.state,
+            truceRemainingSec: pair.truceRemainingSec,
+            hasClaim: this.getClaimSec(player.id, defender.id) > 0,
+            aiIntentNote: this.getIntentNoteForPlayer(defender.id),
+            grudgeNote: this.getGrudgeNote(defender.id, player.id),
+            pactWarningText:
+              check.reason === 'TRUCE'
+                ? pair.truceReason === 'PACT_ENDED'
+                  ? `Post-pact truce active (${Math.ceil(pair.truceRemainingSec)}s)`
+                  : `Peace truce active (${Math.ceil(pair.truceRemainingSec)}s)`
+                : `At Peace — click/drag to declare war (${this.diffConfig.warDeclareCountdownSec}s countdown)`,
+          };
+        }
+        if (check.reason === 'WAR_COUNTDOWN') {
+          const pair = this.getPairState(player.id, defender.id);
+          return {
+            valid: true,
+            targetX,
+            targetY,
+            targetOwnerId: defender.id,
+            targetName: defender.name,
+            committedTroops,
+            defenderLocalStrength: Math.round(defender.troops),
+            terrain,
+            terrainLabel: TERRAIN_INFO[terrain].label,
+            terrainDefensePct: terrainPct,
+            fortDefensePct: fortPct,
+            garrisonTroopsBlocking: 0,
+            enemyRegimentTroops: 0,
+            attackerCorridorBonusPct,
+            attackerOutpostBonusPct,
+            totalDefenseMult,
+            verdict: 'WAR_DECLARED',
+            estimatedRatioText: `War in ${Math.ceil(pair.countdownSec)}s`,
+            borderContactCount,
+            canRaidCaravan: false,
+            diplomaticState: 'DECLARED',
+            warDeclareCountdownSec: pair.countdownSec,
+            hasClaim: this.getClaimSec(player.id, defender.id) > 0,
+            aiIntentNote: this.getIntentNoteForPlayer(defender.id),
+            grudgeNote: this.getGrudgeNote(defender.id, player.id),
+            pactWarningText: `War declared — hostilities open in ${Math.ceil(pair.countdownSec)}s`,
+          };
+        }
+      }
     }
 
     const blockingGarrison = this.findDefendingGarrisonForCell(defender.id, targetX, targetY);
@@ -2628,6 +3971,10 @@ export class GameEngine {
       estimatedRatioText: `${ratio.toFixed(2)} : 1`,
       borderContactCount,
       canRaidCaravan,
+      diplomaticState: this.getPairState(player.id, defender.id).state,
+      hasClaim: this.getClaimSec(player.id, defender.id) > 0,
+      aiIntentNote: this.getIntentNoteForPlayer(defender.id),
+      grudgeNote: this.getGrudgeNote(defender.id, player.id),
     };
   }
 
@@ -2724,15 +4071,36 @@ export class GameEngine {
     if (targetOwnerId === attackerId) return false;
 
     if (targetOwnerId > 0) {
-      const pact = this.isPactBlockingAttack(attackerId, targetOwnerId);
-      if (pact) {
+      const check = this.canAttackRealm(attackerId, targetOwnerId);
+      if (check.counterAttack) {
+        this.escalateCounterAttackToWar(attackerId, targetOwnerId, false);
+      } else if (!check.ok) {
         if (attacker.isPlayer) {
-          this.setAlert(
-            pact.status === 'ACTIVE'
-              ? `Active Pact! Press 9 (Pact) and click them to begin the ${PACT_BREAK_WARNING_SEC}s break notice.`
-              : `Pact breaking — hostilities unlock in ${Math.ceil(pact.breakCountdown)}s.`,
-            'crimson'
-          );
+          if (check.reason === 'PACT') {
+            this.setAlert(
+              `Active Pact! Press 9 (Pact) and click them to begin the ${PACT_BREAK_WARNING_SEC}s break notice.`,
+              'crimson'
+            );
+          } else if (check.reason === 'PACT_BREAKING') {
+            this.setAlert(
+              `Pact breaking — ${Math.ceil(check.remainingSec ?? 0)}s notice + ${PACT_END_GRACE_SEC}s grace remaining.`,
+              'crimson'
+            );
+          } else if (check.reason === 'ALLIANCE') {
+            this.setAlert('Allied realm — break your Alliance in the Council first.', 'crimson');
+          } else if (check.reason === 'WAR_COUNTDOWN') {
+            this.setAlert(
+              `War declared — hostilities unlock in ${Math.ceil(check.remainingSec ?? 0)}s.`,
+              'gold'
+            );
+          } else if (check.reason === 'TRUCE') {
+            this.setAlert(
+              `Truce active (${Math.ceil(check.remainingSec ?? 0)}s remaining).`,
+              'gold'
+            );
+          } else if (check.reason === 'AT_PEACE') {
+            this.setAlert('At peace — declare war first before ordering an attack.', 'gold');
+          }
         }
         return false;
       }
@@ -2787,16 +4155,18 @@ export class GameEngine {
       if (targetOwnerId > 0) {
         const defender = this.getRealm(targetOwnerId);
         if (defender) {
-          defender.relationToPlayer = Math.max(-100, defender.relationToPlayer - 16);
+          this.adjustRelation(targetOwnerId, attackerId, -12);
           defender.tradeCharterSec = 0;
           defender.culturalExchangeSec = 0;
         }
       }
       audioEngine.playOrderAttack();
     } else if (targetOwnerId === 1) {
-      attacker.relationToPlayer = Math.max(-100, attacker.relationToPlayer - 14);
+      this.adjustRelation(attackerId, 1, -10);
       attacker.tradeCharterSec = 0;
       attacker.culturalExchangeSec = 0;
+    } else if (targetOwnerId > 1) {
+      this.adjustRelation(targetOwnerId, attackerId, -10);
     }
     return true;
   }
@@ -3085,14 +4455,15 @@ export class GameEngine {
 
     const targetIdx = port.rallyY * this.gridW + port.rallyX;
     const targetOwnerId = this.owner[targetIdx];
-    if (targetOwnerId > 0 && targetOwnerId !== owner.id) {
-      const pact = this.isPactBlockingAttack(owner.id, targetOwnerId);
-      if (pact) {
-        if (owner.isPlayer) {
-          this.setAlert('Target coast is protected by an active Pact!', 'crimson');
-        }
-        return false;
+    if (targetOwnerId > 0 && targetOwnerId !== owner.id && !this.areAtWar(owner.id, targetOwnerId)) {
+      if (owner.isPlayer) {
+        const targetRealm = this.getRealm(targetOwnerId);
+        this.setAlert(
+          `Declare War on ${targetRealm?.name ?? 'that realm'} before invading their coast!`,
+          'crimson'
+        );
       }
+      return false;
     }
 
     const freeGold = owner.isPlayer && this.godMode.infiniteGold;
@@ -3203,21 +4574,7 @@ export class GameEngine {
 
     if (existing) {
       if (existing.status === 'ACTIVE') {
-        existing.status = 'BREAKING';
-        existing.breakCountdown = PACT_BREAK_WARNING_SEC;
-        existing.brokenByRealmId = playerId;
-        this.territoryDirty = true;
-        this.addCallout(
-          target.centroidX,
-          target.centroidY,
-          `PACT BREAKING (${PACT_BREAK_WARNING_SEC}s)`,
-          '#EF4444'
-        );
-        this.setAlert(
-          `Pact break issued to ${target.name}. Borders unlock in ${PACT_BREAK_WARNING_SEC}s.`,
-          'crimson'
-        );
-        audioEngine.playBetrayalHorn();
+        this.breakPactById(existing.id, playerId);
         return true;
       } else {
         this.setAlert(
@@ -3228,28 +4585,66 @@ export class GameEngine {
       }
     }
 
-    const playerPactCount = this.pacts.filter(
-      (p) => p.realmA === playerId || p.realmB === playerId
-    ).length;
-    if (playerPactCount >= 3) {
-      this.setAlert('Maximum 3 active pacts allowed at once.', 'gold');
+    if (this.areAtWar(playerId, targetOwnerId)) {
+      this.setAlert(`Currently at war with ${target.name} — Sue for Peace in the Council first.`, 'gold');
       return false;
     }
 
-    const strengthRatio = player.troops / Math.max(100, target.troops);
-    const acceptThreshold = this.isTutorialMode
-      ? 0.1
-      : target.personality === 'Diplomat'
-        ? 0.3
-        : target.personality === 'Fortifier'
-          ? 0.48
-          : 0.65;
+    const playerPactCount = this.pacts.filter(
+      (p) => p.realmA === playerId || p.realmB === playerId
+    ).length;
+    if (playerPactCount >= MAX_PLAYER_PACTS) {
+      this.setAlert(`Maximum ${MAX_PLAYER_PACTS} active pacts allowed at once.`, 'gold');
+      return false;
+    }
 
-    if (
-      this.godMode.forceAcceptPacts ||
-      strengthRatio >= acceptThreshold ||
-      target.isMinor
-    ) {
+    const accept = shouldAcceptPact(
+      {
+        id: player.id,
+        name: player.name,
+        isPlayer: player.isPlayer,
+        isMinor: player.isMinor,
+        personality: player.personality,
+        troops: player.troops,
+        maxTroops: player.maxTroops,
+        gold: player.gold,
+        influence: player.influence,
+        tileCount: player.tileCount,
+        capitalIdx: player.capitalIdx,
+        centroidX: player.centroidX,
+        centroidY: player.centroidY,
+        alive: player.alive,
+        caravanIncomePerMin: player.caravanIncomePerMin,
+        seaTradeIncomePerMin: player.seaTradeIncomePerMin,
+        stability: player.stability,
+        recentConqueredTiles: 0,
+      },
+      {
+        id: target.id,
+        name: target.name,
+        isPlayer: target.isPlayer,
+        isMinor: target.isMinor,
+        personality: target.personality,
+        troops: target.troops,
+        maxTroops: target.maxTroops,
+        gold: target.gold,
+        influence: target.influence,
+        tileCount: target.tileCount,
+        capitalIdx: target.capitalIdx,
+        centroidX: target.centroidX,
+        centroidY: target.centroidY,
+        alive: target.alive,
+        caravanIncomePerMin: target.caravanIncomePerMin,
+        seaTradeIncomePerMin: target.seaTradeIncomePerMin,
+        stability: target.stability,
+        recentConqueredTiles: 0,
+      },
+      this.getRelation(target.id, playerId),
+      this.isTutorialMode,
+      this.godMode.forceAcceptPacts
+    );
+
+    if (accept.ok) {
       this.createPact(playerId, targetOwnerId);
       this.territoryDirty = true;
       this.addCallout(target.centroidX, target.centroidY, 'PACT SIGNED (3m)', '#22C55E');
@@ -3261,40 +4656,53 @@ export class GameEngine {
       return true;
     } else {
       this.addCallout(target.centroidX, target.centroidY, 'PACT DECLINED', '#EF4444');
-      this.setAlert(
-        `${target.name} declined — they outnumber your army. Build troops or forts first.`,
-        'crimson'
-      );
+      this.setAlert(accept.reason ?? `${target.name} declined.`, 'crimson');
       audioEngine.playUiClick();
       return false;
     }
   }
 
-  public breakPactById(pactId: number): void {
+  public breakPactById(pactId: number, breakerId = 1, isDemo = false): void {
     const pact = this.pacts.find((p) => p.id === pactId);
     if (!pact || pact.status !== 'ACTIVE') return;
     pact.status = 'BREAKING';
     pact.breakCountdown = PACT_BREAK_WARNING_SEC;
-    pact.brokenByRealmId = 1;
+    pact.brokenByRealmId = breakerId;
     this.territoryDirty = true;
-    const otherId = pact.realmA === 1 ? pact.realmB : pact.realmA;
+    const otherId = pact.realmA === breakerId ? pact.realmB : pact.realmA;
+    const breaker = this.getRealm(breakerId);
     const other = this.getRealm(otherId);
-    if (other) {
-      this.addCallout(
-        other.centroidX,
-        other.centroidY,
-        `PACT BREAKING (${PACT_BREAK_WARNING_SEC}s)`,
-        '#EF4444'
+
+    if (!isDemo) {
+      for (const r of this.realms) {
+        if (r.alive && !r.isPlayer && r.id !== breakerId) {
+          this.adjustRelation(r.id, breakerId, -18);
+        }
+      }
+      this.addGrudge(otherId, breakerId, 'BETRAYAL', 30, 300);
+      if (breakerId === 1) {
+        this.playerReputation = Math.max(-100, this.playerReputation - 18);
+      }
+      if (other) {
+        this.addCallout(
+          other.centroidX,
+          other.centroidY,
+          `PACT BREAKING (${PACT_BREAK_WARNING_SEC}s)`,
+          '#EF4444'
+        );
+      }
+      this.recordDiplomacyEvent(
+        'PACT',
+        `${breaker?.name ?? 'Realm'} is breaking their Pact with ${other?.name ?? 'partner'} (${PACT_BREAK_WARNING_SEC}s warning + ${PACT_END_GRACE_SEC}s grace).`,
+        [breakerId, otherId],
+        'crimson',
+        isDemo
       );
-      this.setAlert(
-        `Betrayal notice sent to ${other.name} — ${PACT_BREAK_WARNING_SEC}s until border opens.`,
-        'crimson'
-      );
+      if (breakerId === 1 || otherId === 1) audioEngine.playBetrayalHorn();
     }
-    audioEngine.playBetrayalHorn();
   }
 
-  private createPact(realmA: number, realmB: number): void {
+  private createPact(realmA: number, realmB: number, isDemo = false): void {
     this.offensives = this.offensives.filter(
       (o) =>
         !(
@@ -3310,12 +4718,20 @@ export class GameEngine {
       remainingSec: PACT_DURATION_SEC,
       breakCountdown: 0,
       brokenByRealmId: null,
+      expiryNoticed: false,
     });
-    if (realmA === 1 || realmB === 1) {
-      const other = this.getRealm(realmA === 1 ? realmB : realmA);
-      if (other) {
-        other.relationToPlayer = Math.min(100, other.relationToPlayer + 22);
-      }
+    this.adjustRelation(realmA, realmB, 22);
+    this.adjustRelation(realmB, realmA, 22);
+    const ra = this.getRealm(realmA);
+    const rb = this.getRealm(realmB);
+    if (ra && rb) {
+      this.recordDiplomacyEvent(
+        'PACT',
+        `${ra.name} and ${rb.name} signed a 3-minute Non-Aggression Pact.`,
+        [realmA, realmB],
+        realmA === 1 || realmB === 1 ? 'emerald' : undefined,
+        isDemo
+      );
     }
   }
 
@@ -3619,8 +5035,19 @@ export class GameEngine {
     this.updateSeaConvoys(dt, isDemo);
     this.updateFleets(dt, isDemo);
     this.updatePacts(dt, isDemo);
+    this.updateAlliances(dt, isDemo);
+    this.updateDiplomaticPairs(dt, isDemo);
+    this.aiDiplomacyTimer += dt;
+    if (this.aiDiplomacyTimer >= 4.0) {
+      this.aiDiplomacyTimer = 0;
+      this.updateCoalitions(isDemo);
+    }
     if (isDemo || !this.godMode.freezeAi) {
+      const t0 = performance.now();
       this.updateAi(dt, isDemo);
+      this.lastAiTickMs = performance.now() - t0;
+    } else {
+      this.lastAiTickMs = 0;
     }
 
     this.centroidTimer += dt;
@@ -3654,7 +5081,7 @@ export class GameEngine {
         continue;
       }
 
-      if (off.targetOwnerId > 0 && this.isPactBlockingAttack(off.attackerId, off.targetOwnerId)) {
+      if (off.targetOwnerId > 0 && !this.areAtWar(off.attackerId, off.targetOwnerId)) {
         attacker.troops = Math.min(attacker.maxTroops, attacker.troops + off.troopsRemaining);
         this.offensives.splice(oi, 1);
         continue;
@@ -3679,7 +5106,7 @@ export class GameEngine {
         const x = idx % this.gridW;
         const y = (idx / this.gridW) | 0;
         const def = this.getCellDefenseMultiplier(idx, off.targetOwnerId).total;
-        const jitter = Math.random() * 3.8;
+        const jitter = this.rng.next() * 3.8;
 
         let score: number;
         if (activeCorridor) {
@@ -3832,6 +5259,10 @@ export class GameEngine {
         attacker.tileCount++;
         capturedCount++;
         anyCapture = true;
+        this.recentConqueredTiles.set(attacker.id, (this.recentConqueredTiles.get(attacker.id) ?? 0) + 1);
+        if (defender) {
+          this.recordWarCasualties(attacker.id, defender.id, effectiveCost, effectiveCost * 0.8, 1);
+        }
 
         this.handleTileStructureCapture(cellIdx, attacker, isDemo);
       }
@@ -3930,6 +5361,31 @@ export class GameEngine {
   private handleRealmEliminated(defeated: Realm, conqueror: Realm, isDemo: boolean): void {
     defeated.alive = false;
     this.pacts = this.pacts.filter((p) => p.realmA !== defeated.id && p.realmB !== defeated.id);
+    this.alliances = this.alliances.filter((a) => a.realmA !== defeated.id && a.realmB !== defeated.id);
+    for (let i = this.coalitions.length - 1; i >= 0; i--) {
+      const c = this.coalitions[i];
+      if (c.targetRealmId === defeated.id) {
+        this.coalitions.splice(i, 1);
+      } else {
+        c.memberRealmIds = c.memberRealmIds.filter((m) => m !== defeated.id);
+        if (c.memberRealmIds.length < 2) this.coalitions.splice(i, 1);
+      }
+    }
+    for (const [k, pair] of this.diplomaticPairs) {
+      if (pair.realmA === defeated.id || pair.realmB === defeated.id) {
+        this.diplomaticPairs.delete(k);
+      }
+    }
+    this.queuedOrders = this.queuedOrders.filter(
+      (q) => q.attackerId !== defeated.id && q.targetRealmId !== defeated.id
+    );
+    this.grudges = this.grudges.filter(
+      (g) => g.fromRealmId !== defeated.id && g.againstRealmId !== defeated.id
+    );
+    this.diplomaticDispatchQueue = this.diplomaticDispatchQueue.filter(
+      (d) => d.sourceRealmId !== defeated.id && d.targetRealmId !== defeated.id
+    );
+    this.aiMemory.delete(defeated.id);
     this.corridors = this.corridors.filter((c) => c.ownerId !== defeated.id);
     this.regiments = this.regiments.filter((r) => r.ownerId !== defeated.id);
     if (!isDemo) {
@@ -3964,15 +5420,15 @@ export class GameEngine {
         if (s.caravanTimer <= 0) {
           s.caravanTimer =
             s.townUpgrade === 'MARKET'
-              ? 7.8 + Math.random() * 3.8
-              : 11.5 + Math.random() * 5.5;
+              ? 7.8 + this.rng.next() * 3.8
+              : 11.5 + this.rng.next() * 5.5;
           this.trySpawnCaravan(s);
         }
       }
       if (s.type === 'PORT') {
         s.seaTradeTimer -= dt;
         if (s.seaTradeTimer <= 0) {
-          s.seaTradeTimer = 13.5 + Math.random() * 5.5;
+          s.seaTradeTimer = 13.5 + this.rng.next() * 5.5;
           this.trySpawnSeaConvoy(s);
         }
       }
@@ -4191,7 +5647,7 @@ export class GameEngine {
         cellOwner > 0 &&
         cellOwner !== c.ownerId &&
         cellOwner !== c.partnerOwnerId &&
-        !this.areAllied(cellOwner, c.ownerId)
+        this.areAtWar(cellOwner, c.ownerId)
       ) {
         const raider = this.getRealm(cellOwner);
         if (raider && raider.alive) {
@@ -4267,7 +5723,7 @@ export class GameEngine {
         if (
           f.ownerId !== c.ownerId &&
           f.ownerId !== c.partnerOwnerId &&
-          !this.areAllied(f.ownerId, c.ownerId) &&
+          this.areAtWar(f.ownerId, c.ownerId) &&
           Math.hypot(f.x - c.x, f.y - c.y) <= 5.0
         ) {
           const raider = this.getRealm(f.ownerId);
@@ -4351,7 +5807,7 @@ export class GameEngine {
     if (
       defenderId > 0 &&
       defenderId !== owner.id &&
-      this.isPactBlockingAttack(owner.id, defenderId)
+      !this.areAtWar(owner.id, defenderId)
     ) {
       owner.troops = Math.min(owner.maxTroops, owner.troops + f.troops);
       return;
@@ -4373,7 +5829,7 @@ export class GameEngine {
         if (this.map.terrain[idx] === TerrainType.Ocean) continue;
         const prev = this.owner[idx];
         if (prev === owner.id) continue;
-        if (prev > 0 && this.isPactBlockingAttack(owner.id, prev)) continue;
+        if (prev > 0 && !this.areAtWar(owner.id, prev)) continue;
 
         const tileCost = (prev === 0 ? 11 : 22) * defInfo.total;
         if (remaining < tileCost) continue;
@@ -4385,10 +5841,12 @@ export class GameEngine {
             prevRealm.tileCount = Math.max(0, prevRealm.tileCount - 1);
             prevRealm.troops = Math.max(0, prevRealm.troops - tileCost * 0.65);
           }
+          this.recordWarCasualties(owner.id, prev, tileCost, tileCost * 0.65, 1);
         }
         this.owner[idx] = owner.id;
         owner.tileCount++;
         landedTiles++;
+        this.recentConqueredTiles.set(owner.id, (this.recentConqueredTiles.get(owner.id) ?? 0) + 1);
         this.handleTileStructureCapture(idx, owner, isDemo);
       }
     }
@@ -4436,41 +5894,446 @@ export class GameEngine {
   private updatePacts(dt: number, isDemo: boolean): void {
     for (let i = this.pacts.length - 1; i >= 0; i--) {
       const p = this.pacts[i];
+      const otherId = p.realmA === 1 ? p.realmB : p.realmA;
+      const involvesPlayer = p.realmA === 1 || p.realmB === 1;
+      const ra = this.getRealm(p.realmA);
+      const rb = this.getRealm(p.realmB);
+
       if (p.status === 'ACTIVE') {
         p.remainingSec -= dt;
-        if (p.remainingSec <= 0) {
-          const involvesPlayer = p.realmA === 1 || p.realmB === 1;
+        if (p.remainingSec <= PACT_EXPIRY_NOTICE_SEC && p.remainingSec > 0 && !p.expiryNoticed) {
+          p.expiryNoticed = true;
           if (!isDemo && involvesPlayer) {
-            const other = this.getRealm(p.realmA === 1 ? p.realmB : p.realmA);
-            this.setAlert(`Pact with ${other?.name ?? 'ally'} expired peacefully.`, 'gold');
+            const other = this.getRealm(otherId);
+            this.setAlert(
+              `Pact with ${other?.name ?? 'partner'} expires in ${Math.ceil(p.remainingSec)}s — renew or let it lapse.`,
+              'gold'
+            );
+            this.queueDiplomaticDispatch({
+              kind: 'PACT_RENEW',
+              sourceRealmId: otherId,
+              targetRealmId: 1,
+              title: `Pact Expiring with ${other?.name ?? 'Partner'}`,
+              subtitle: `Non-Aggression Pact · ${Math.ceil(p.remainingSec)}s Remaining`,
+              body: `Your Non-Aggression Pact with ${other?.name ?? 'this realm'} will soon expire peacefully, followed by a ${PACT_END_GRACE_SEC}s grace period. Would you like to renew it?`,
+              choices: [
+                { id: 'renew_pact', label: 'Renew Pact (3m)', effectText: 'Extend Pact · +10 Relations' },
+                { id: 'let_expire', label: 'Let Pact Lapse', effectText: `${PACT_END_GRACE_SEC}s grace after expiry` },
+              ],
+            });
+          }
+        }
+        if (p.remainingSec <= 0) {
+          const pair = this.getPairState(p.realmA, p.realmB);
+          pair.state = 'TRUCE';
+          pair.truceRemainingSec = PACT_END_GRACE_SEC;
+          pair.truceReason = 'PACT_ENDED';
+          if (involvesPlayer) {
+            this.playerReputation = Math.min(100, this.playerReputation + 6);
           }
           this.pacts.splice(i, 1);
           this.territoryDirty = true;
+          if (ra && rb) {
+            this.recordDiplomacyEvent(
+              'PACT',
+              `Pact between ${ra.name} and ${rb.name} expired peacefully (${PACT_END_GRACE_SEC}s grace truce).`,
+              [p.realmA, p.realmB],
+              involvesPlayer ? 'gold' : undefined,
+              isDemo
+            );
+          }
         }
       } else {
         p.breakCountdown -= dt;
         if (p.breakCountdown <= 0) {
-          const involvesPlayer = p.realmA === 1 || p.realmB === 1;
-          if (!isDemo && involvesPlayer) {
-            const other = this.getRealm(p.realmA === 1 ? p.realmB : p.realmA);
-            this.setAlert(
-              `Pact with ${other?.name ?? 'rival'} has ended — borders are now open!`,
-              'crimson'
-            );
-            audioEngine.playOrderAttack();
-          }
+          const pair = this.getPairState(p.realmA, p.realmB);
+          pair.state = 'TRUCE';
+          pair.truceRemainingSec = PACT_END_GRACE_SEC;
+          pair.truceReason = 'PACT_ENDED';
           this.pacts.splice(i, 1);
           this.territoryDirty = true;
+          if (ra && rb) {
+            this.recordDiplomacyEvent(
+              'PACT',
+              `Broken Pact between ${ra.name} and ${rb.name} ended (${PACT_END_GRACE_SEC}s post-pact grace).`,
+              [p.realmA, p.realmB],
+              involvesPlayer ? 'crimson' : undefined,
+              isDemo
+            );
+          }
+          if (!isDemo && involvesPlayer) {
+            audioEngine.playOrderAttack();
+          }
         }
       }
     }
   }
 
-  private updateAi(dt: number, isDemo: boolean): void {
-    const activeAttacksOnPlayer = this.offensives.filter((o) => o.targetOwnerId === 1).length;
+  private getCachedSpatialData(): WorldSpatialCacheData {
+    const realmSnapshots: AiRealmSnapshot[] = this.realms.map((r) => ({
+      id: r.id,
+      name: r.name,
+      isPlayer: r.isPlayer,
+      isMinor: r.isMinor,
+      personality: r.personality,
+      troops: r.troops,
+      maxTroops: r.maxTroops,
+      gold: r.gold,
+      influence: r.influence,
+      tileCount: r.tileCount,
+      capitalIdx: r.capitalIdx,
+      centroidX: r.centroidX,
+      centroidY: r.centroidY,
+      alive: r.alive,
+      caravanIncomePerMin: r.caravanIncomePerMin,
+      seaTradeIncomePerMin: r.seaTradeIncomePerMin,
+      stability: r.stability,
+      recentConqueredTiles: 0,
+    }));
+    return this.spatialCache.getOrRebuild({
+      elapsedSec: this.elapsedSec,
+      gridW: this.gridW,
+      gridH: this.gridH,
+      totalLandTiles: this.map.totalLandTiles,
+      owner: this.owner,
+      terrain: this.map.terrain,
+      fortOwnerMask: this.fortOwnerMask,
+      realms: realmSnapshots,
+    });
+  }
+
+  private buildAiSnapshot(isDemo: boolean): AiWorldSnapshot {
+    const era = this.getGrowthEraInfo(isDemo);
     const inGracePeriod =
       !isDemo && (this.isTutorialMode || this.elapsedSec < this.diffConfig.earlyGraceSec);
+    const realmSnapshots: AiRealmSnapshot[] = [];
+    const realmsById = new Map<number, AiRealmSnapshot>();
+    for (const r of this.realms) {
+      const snap: AiRealmSnapshot = {
+        id: r.id,
+        name: r.name,
+        isPlayer: r.isPlayer,
+        isMinor: r.isMinor,
+        personality: r.personality,
+        troops: r.troops,
+        maxTroops: r.maxTroops,
+        gold: r.gold,
+        influence: r.influence,
+        tileCount: r.tileCount,
+        capitalIdx: r.capitalIdx,
+        centroidX: r.centroidX,
+        centroidY: r.centroidY,
+        alive: r.alive,
+        caravanIncomePerMin: r.caravanIncomePerMin,
+        seaTradeIncomePerMin: r.seaTradeIncomePerMin,
+        stability: r.stability,
+        recentConqueredTiles: this.recentConqueredTiles.get(r.id) ?? 0,
+      };
+      realmSnapshots.push(snap);
+      realmsById.set(r.id, snap);
+    }
+
+    const spatial = this.spatialCache.getOrRebuild({
+      elapsedSec: this.elapsedSec,
+      gridW: this.gridW,
+      gridH: this.gridH,
+      totalLandTiles: this.map.totalLandTiles,
+      owner: this.owner,
+      terrain: this.map.terrain,
+      fortOwnerMask: this.fortOwnerMask,
+      realms: realmSnapshots,
+    });
+
+    const hostileToPlayerIds = new Set<number>();
+    for (const off of this.offensives) {
+      if (off.targetOwnerId === 1) {
+        hostileToPlayerIds.add(off.attackerId);
+      }
+    }
+    for (const pair of this.diplomaticPairs.values()) {
+      if (pair.state === 'WAR' || pair.state === 'DECLARED') {
+        if (pair.realmA === 1) hostileToPlayerIds.add(pair.realmB);
+        else if (pair.realmB === 1) hostileToPlayerIds.add(pair.realmA);
+      }
+    }
+
+    return {
+      gridW: this.gridW,
+      gridH: this.gridH,
+      totalLandTiles: this.map.totalLandTiles,
+      elapsedSec: this.elapsedSec,
+      isDemo,
+      isTutorialMode: this.isTutorialMode,
+      eraId: era.id,
+      diffConfig: this.diffConfig,
+      inGracePeriod,
+      realms: realmSnapshots,
+      realmsById,
+      structures: this.structures,
+      regiments: this.regiments,
+      offensives: this.offensives,
+      pacts: this.pacts,
+      alliances: this.alliances,
+      coalitions: this.coalitions,
+      diplomaticPairs: this.diplomaticPairs,
+      relations: this.relations,
+      claims: this.claims,
+      grudges: this.grudges,
+      resourceNodes: this.map.resourceNodes,
+      terrain: this.map.terrain,
+      isCoast: this.map.isCoast,
+      owner: this.owner,
+      fortOwnerMask: this.fortOwnerMask,
+      neighborsByRealm: spatial.neighborsByRealm,
+      neutralBordersByRealm: spatial.neutralBordersByRealm,
+      rivalBordersByPair: spatial.rivalBordersByPair,
+      ownBorderCellsByRealm: spatial.ownBorderCellsByRealm,
+      pairDefenseSummary: spatial.pairDefenseSummary,
+      threatScores: spatial.threatScores,
+      hostileToPlayerIds,
+      memories: this.aiMemory,
+    };
+  }
+
+  private applyAiAction(
+    realm: Realm,
+    action: AiIntentAction,
+    isDemo: boolean,
+    snapshot: AiWorldSnapshot
+  ): void {
+    switch (action.type) {
+      case 'MUSTER_REGIMENT':
+        this.musterRegiment(realm.id, action.unitClass, action.x, action.y, action.allocationPct);
+        break;
+      case 'BUILD_STRUCTURE':
+        this.buildStructure(
+          realm.id,
+          action.structureType,
+          action.x,
+          action.y,
+          action.allocationPct ?? 0.35
+        );
+        break;
+      case 'LAUNCH_FLEET': {
+        const port = this.structures.find((s) => s.id === action.portId && s.ownerId === realm.id);
+        if (port && port.fleetCooldown <= 0) {
+          port.rallyX = action.targetX;
+          port.rallyY = action.targetY;
+          this.launchFleetFromPort(port.id, action.allocationPct);
+        }
+        break;
+      }
+      case 'ORDER_REGIMENT': {
+        const reg = this.regiments.find((rg) => rg.id === action.regimentId && rg.ownerId === realm.id);
+        if (reg) {
+          if (action.stance) reg.stance = action.stance;
+          this.orderRegimentMove(reg.id, action.targetX, action.targetY);
+        }
+        break;
+      }
+      case 'ENTRENCH_REGIMENT': {
+        const reg = this.regiments.find((rg) => rg.id === action.regimentId && rg.ownerId === realm.id);
+        if (reg && reg.stance !== 'ENTRENCH') {
+          this.setRegimentStance(reg.id, 'ENTRENCH');
+        }
+        break;
+      }
+      case 'BREAK_PACT': {
+        this.breakPactById(action.pactId, realm.id, isDemo);
+        break;
+      }
+      case 'RENEW_PACT': {
+        const pact = this.pacts.find((p) => p.id === action.pactId && p.status === 'ACTIVE');
+        if (pact) {
+          pact.remainingSec = PACT_DURATION_SEC;
+          pact.expiryNoticed = false;
+          const other = this.getRealm(action.targetRealmId);
+          if (other) {
+            this.recordDiplomacyEvent(
+              'PACT',
+              `${realm.name} and ${other.name} renewed their Non-Aggression Pact.`,
+              [realm.id, other.id],
+              other.isPlayer ? 'emerald' : undefined,
+              isDemo
+            );
+          }
+        }
+        break;
+      }
+      case 'PROPOSE_PACT': {
+        const other = this.getRealm(action.targetRealmId);
+        if (!other || !other.alive || other.isPlayer) break;
+        if (this.getPactBetween(realm.id, other.id) || this.getAllianceBetween(realm.id, other.id)) break;
+        if (this.areAtWar(realm.id, other.id)) break;
+        const countA = this.pacts.filter((p) => p.realmA === realm.id || p.realmB === realm.id).length;
+        const countB = this.pacts.filter((p) => p.realmA === other.id || p.realmB === other.id).length;
+        if (countA >= MAX_PLAYER_PACTS || countB >= MAX_PLAYER_PACTS) break;
+        const rSnap = snapshot.realmsById.get(realm.id);
+        const oSnap = snapshot.realmsById.get(other.id);
+        if (!rSnap || !oSnap) break;
+        const acc = shouldAcceptPact(
+          rSnap,
+          oSnap,
+          this.getRelation(other.id, realm.id),
+          this.isTutorialMode,
+          false
+        );
+        if (acc.ok) {
+          this.createPact(realm.id, other.id, isDemo);
+          this.territoryDirty = true;
+        }
+        break;
+      }
+      case 'PROPOSE_ALLIANCE': {
+        const other = this.getRealm(action.targetRealmId);
+        if (!other || !other.alive || other.isPlayer) break;
+        const rSnap = snapshot.realmsById.get(realm.id);
+        const oSnap = snapshot.realmsById.get(other.id);
+        if (!rSnap || !oSnap) break;
+        const threatHigh = (snapshot.threatScores.get(1) ?? 0) >= 42 ||
+          snapshot.realms.some((x) => x.alive && x.id !== realm.id && x.id !== other.id && (snapshot.threatScores.get(x.id) ?? 0) >= 48);
+        const acc = shouldAcceptAlliance(
+          rSnap,
+          oSnap,
+          this.getRelation(other.id, realm.id),
+          threatHigh,
+          false
+        );
+        if (acc.ok) {
+          this.formAlliance(realm.id, other.id, isDemo);
+        }
+        break;
+      }
+      case 'BREAK_ALLIANCE': {
+        this.breakAllianceById(action.allianceId, realm.id, isDemo);
+        break;
+      }
+      case 'FABRICATE_CLAIM': {
+        const target = this.getRealm(action.targetRealmId);
+        if (!target || !target.alive) break;
+        const cost = DIPLOMACY_ACTION_COSTS.FABRICATE_CLAIM;
+        if (realm.influence < cost) break;
+        realm.influence -= cost;
+        this.setClaim(realm.id, target.id, 180);
+        this.adjustRelation(target.id, realm.id, -20);
+        this.addGrudge(target.id, realm.id, 'CLAIM', 20, 220);
+        this.recordDiplomacyEvent(
+          'CLAIM',
+          `${realm.name} fabricated a Casus Belli claim against ${target.name}!`,
+          [realm.id, target.id],
+          target.isPlayer ? 'crimson' : undefined,
+          isDemo
+        );
+        if (!isDemo && target.isPlayer) {
+          this.queueDiplomaticDispatch({
+            kind: 'CLAIM_WARNING',
+            sourceRealmId: realm.id,
+            targetRealmId: 1,
+            title: `${realm.name} Fabricated a Claim`,
+            subtitle: `${realm.personality} Intent · Early Warning`,
+            body: `Envoys report ${realm.name} is pressing territorial claims along your border. Expect a war declaration unless relations improve or you secure a Pact.`,
+            choices: [
+              { id: 'prepare_pact', label: 'Offer Formal Pact (55 Inf)', effectText: 'Block hostilities if accepted' },
+              { id: 'dismiss', label: 'Prepare Defenses', effectText: 'Fortify the threatened front' },
+            ],
+          });
+        }
+        break;
+      }
+      case 'DECLARE_WAR': {
+        const queued =
+          action.focusX !== undefined && action.focusY !== undefined
+            ? {
+                targetX: action.focusX,
+                targetY: action.focusY,
+                allocationPct: 0.25,
+                isFocused: true,
+              }
+            : undefined;
+        const ok = this.declareWar(realm.id, action.targetRealmId, queued, false, isDemo, false);
+        if (ok && action.targetRealmId === 1) {
+          snapshot.hostileToPlayerIds.add(realm.id);
+        }
+        break;
+      }
+      case 'OFFER_PEACE': {
+        const target = this.getRealm(action.targetRealmId);
+        if (!target || !target.alive) break;
+        const pair = this.getPairState(realm.id, target.id);
+        if (pair.state !== 'WAR' || pair.peaceOfferCooldownSec > 0) break;
+        if (target.isPlayer) {
+          if (isDemo) {
+            this.signWhitePeace(realm.id, target.id, true);
+          } else {
+            pair.peaceOfferFromId = realm.id;
+            pair.peaceOfferCooldownSec = 35;
+            this.queueDiplomaticDispatch({
+              kind: 'PEACE_OFFER',
+              sourceRealmId: realm.id,
+              targetRealmId: 1,
+              title: `${realm.name} Offers White Peace`,
+              subtitle: `War Exhaustion · ${Math.ceil(pair.warDurationSec)}s Campaign`,
+              body: `${realm.name} seeks an honorable White Peace. Borders will freeze where your armies stand under a ${PEACE_TRUCE_SEC}s truce.`,
+              choices: [
+                { id: 'accept_peace', label: 'Sign White Peace', effectText: `${PEACE_TRUCE_SEC}s truce · status quo borders` },
+                { id: 'refuse_peace', label: 'Press the War', effectText: 'Decline peace offer' },
+              ],
+            });
+          }
+        } else {
+          const targetSnap = snapshot.realmsById.get(target.id);
+          if (!targetSnap) break;
+          const targetExh = pair.realmA === target.id ? pair.warExhaustionA : pair.warExhaustionB;
+          const myExh = pair.realmA === realm.id ? pair.warExhaustionA : pair.warExhaustionB;
+          const oppRatio = realm.troops / Math.max(90, target.troops);
+          if (shouldAcceptPeace(targetSnap, targetExh, myExh, oppRatio, false) || targetExh >= 34) {
+            this.signWhitePeace(realm.id, target.id, isDemo);
+          } else {
+            pair.peaceOfferCooldownSec = 25;
+          }
+        }
+        break;
+      }
+      case 'ORGANIZE_COALITION': {
+        this.updateCoalitions(isDemo);
+        break;
+      }
+      case 'LAUNCH_ATTACK': {
+        const ok = this.launchAttack(
+          realm.id,
+          action.targetX,
+          action.targetY,
+          action.allocationPct,
+          action.isFocused
+        );
+        if (ok && action.targetOwnerId === 1) {
+          snapshot.hostileToPlayerIds.add(realm.id);
+        }
+        break;
+      }
+      case 'UPDATE_MEMORY': {
+        const prev = this.aiMemory.get(realm.id);
+        this.aiMemory.set(realm.id, action.memory);
+        if (
+          !isDemo &&
+          action.memory.committedTargetId === 1 &&
+          action.memory.posture === 'PREPARE_WAR' &&
+          (!prev || prev.lastWarnedTargetId !== 1 || this.elapsedSec - prev.lastWarningAtSec > 75)
+        ) {
+          action.memory.lastWarnedTargetId = 1;
+          action.memory.lastWarningAtSec = this.elapsedSec;
+          this.setAlert(`${realm.name} is massing forces near your border.`, 'crimson');
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private updateAi(dt: number, isDemo: boolean): void {
     const era = this.getGrowthEraInfo(isDemo);
+    let snapshot: AiWorldSnapshot | null = null;
 
     for (const r of this.realms) {
       if (r.isPlayer || !r.alive) continue;
@@ -4479,249 +6342,19 @@ export class GameEngine {
 
       const paceFactor = era.id === 'OPENING' ? 1.85 : era.id === 'ENDGAME' ? 1.05 : 1.55;
       const baseInterval = (this.isTutorialMode ? 4.8 : this.diffConfig.aiThinkInterval) * paceFactor;
-      r.aiThinkTimer = baseInterval * (0.8 + Math.random() * 0.5) * (r.isMinor ? 1.35 : 1);
+      r.aiThinkTimer = baseInterval * (0.8 + this.rng.next() * 0.5) * (r.isMinor ? 1.35 : 1);
 
-      const ratio = r.troops / Math.max(1, r.maxTroops);
-
-      // 1. Structure & Micro Placement
-      const towns = this.structures.filter(
-        (s) => s.ownerId === r.id && (s.type === 'TOWN' || s.type === 'CAPITAL')
-      );
-      const forts = this.structures.filter((s) => s.ownerId === r.id && s.type === 'FORT');
-      const ports = this.structures.filter((s) => s.ownerId === r.id && s.type === 'PORT');
-      const garrisons = this.structures.filter((s) => s.ownerId === r.id && s.type === 'GARRISON');
-      const outposts = this.structures.filter((s) => s.ownerId === r.id && s.type === 'OUTPOST');
-      const myRegs = this.regiments.filter((reg) => reg.ownerId === r.id);
-
-      // AI Mustering of Field Regiments (Vanguard, Cavalry, Siege)
-      const desiredRegs = this.isTutorialMode ? 1 : r.isMinor ? 1 : Math.min(5, 1 + Math.floor(r.tileCount / 180));
-      if (myRegs.length < desiredRegs && r.troops > 460 && r.gold >= 95 && r.tileCount > 50) {
-        const capX = r.capitalIdx % this.gridW;
-        const capY = (r.capitalIdx / this.gridW) | 0;
-        const chosenClass: RegimentClass =
-          myRegs.length === 0
-            ? 'VANGUARD'
-            : myRegs.length === 1
-              ? 'CAVALRY'
-              : 'SIEGE';
-        if (this.owner[r.capitalIdx] === r.id) {
-          this.musterRegiment(r.id, chosenClass, capX, capY, 0.24);
-        }
+      if (!snapshot) {
+        snapshot = this.buildAiSnapshot(isDemo);
       }
+      const realmSnap = snapshot.realmsById.get(r.id);
+      if (!realmSnap) continue;
 
-      if (r.gold >= STRUCTURE_COSTS.TOWN && towns.length < (r.isMinor ? 2 : 5) && r.tileCount > 60) {
-        const spot = this.findAiBuildSpot(r.id, 'TOWN');
-        if (spot) this.buildStructure(r.id, 'TOWN', spot.x, spot.y);
-      } else if (
-        !this.isTutorialMode &&
-        r.gold >= STRUCTURE_COSTS.GARRISON &&
-        r.troops > 450 &&
-        garrisons.length < (r.personality === 'Fortifier' ? 4 : 2) &&
-        r.tileCount > 75
-      ) {
-        const spot = this.findAiBuildSpot(r.id, 'GARRISON');
-        if (spot) this.buildStructure(r.id, 'GARRISON', spot.x, spot.y, 0.24);
-      } else if (
-        !this.isTutorialMode &&
-        r.gold >= STRUCTURE_COSTS.FORT &&
-        forts.length < (r.personality === 'Fortifier' ? 4 : 2) &&
-        r.tileCount > 95
-      ) {
-        const spot = this.findAiBuildSpot(r.id, 'FORT');
-        if (spot) this.buildStructure(r.id, 'FORT', spot.x, spot.y);
-      } else if (
-        !this.isTutorialMode &&
-        r.gold >= STRUCTURE_COSTS.PORT &&
-        ports.length < (r.personality === 'Corsair' ? 3 : 2) &&
-        r.tileCount > 85
-      ) {
-        const spot = this.findAiBuildSpot(r.id, 'PORT');
-        if (spot) this.buildStructure(r.id, 'PORT', spot.x, spot.y);
-      }
-
-      // 2. Naval fleet launches
-      if (
-        !this.isTutorialMode &&
-        ports.length > 0 &&
-        ratio > 0.6 &&
-        r.gold >= STRUCTURE_COSTS.FLEET + 35
-      ) {
-        const port = ports[(Math.random() * ports.length) | 0];
-        if (port.fleetCooldown <= 0 && Math.random() < (r.personality === 'Corsair' ? 0.34 : 0.14)) {
-          const coastalTarget = this.findAiNavalTarget(r.id, port.x, port.y, inGracePeriod);
-          if (coastalTarget) {
-            port.rallyX = coastalTarget.x;
-            port.rallyY = coastalTarget.y;
-            this.launchFleetFromPort(port.id, 0.28);
-          }
-        }
-      }
-
-      // 3. Neutral land expansion (measured pace for 30-min games)
-      const neutralBorder = this.findBorderCells(r.id, 0);
-      if (neutralBorder.length > 0 && ratio > 0.5) {
-        const pick = neutralBorder[(Math.random() * neutralBorder.length) | 0];
-        const px = pick % this.gridW;
-        const py = (pick / this.gridW) | 0;
-        // Direct idle regiments to march onto the frontier too
-        for (const reg of myRegs) {
-          if (reg.targetX === null && reg.routedTimer <= 0 && Math.random() < 0.55) {
-            this.orderRegimentMove(reg.id, px, py);
-          }
-        }
-        this.launchAttack(r.id, px, py, 0.18, false);
-        continue;
-      }
-
-      if (this.isTutorialMode) continue;
-
-      // 4. Evaluate bordering rivals
-      const neighbors = this.findNeighborRealms(r.id);
-      if (neighbors.length === 0) continue;
-
-      for (const nId of neighbors) {
-        const pact = this.getPactBetween(r.id, nId);
-        if (pact && pact.status === 'ACTIVE' && pact.remainingSec < 80) {
-          const other = this.getRealm(nId);
-          if (
-            other &&
-            r.troops > other.troops * 2.5 &&
-            r.personality !== 'Diplomat' &&
-            Math.random() < 0.04 * this.diffConfig.aiAggression
-          ) {
-            pact.status = 'BREAKING';
-            pact.breakCountdown = PACT_BREAK_WARNING_SEC;
-            pact.brokenByRealmId = r.id;
-            this.territoryDirty = true;
-            if (!isDemo && other.isPlayer) {
-              this.addCallout(r.centroidX, r.centroidY, 'BETRAYAL WARNING (12s)', '#EF4444');
-              this.setAlert(
-                `WARNING: ${r.name} is breaking your Pact! 12s before they can attack.`,
-                'crimson'
-              );
-              audioEngine.playBetrayalHorn();
-            }
-          }
-        }
-      }
-
-      if (ratio < 0.56) continue;
-
-      let bestTarget: { id: number; score: number } | null = null;
-      for (const nId of neighbors) {
-        if (this.isPactBlockingAttack(r.id, nId)) continue;
-        if (nId === 1) {
-          if (inGracePeriod) continue;
-          if (activeAttacksOnPlayer >= this.diffConfig.aiDogpileLimit) continue;
-        }
-        const other = this.getRealm(nId);
-        if (!other || !other.alive) continue;
-        const advantage = r.troops / Math.max(90, other.troops);
-        const minAdv =
-          (r.personality === 'Expansionist' ? 1.08 : 1.28) / this.diffConfig.aiAggression;
-        if (advantage >= minAdv && (!bestTarget || advantage > bestTarget.score)) {
-          bestTarget = { id: nId, score: advantage };
-        }
-      }
-
-      if (bestTarget) {
-        const border = this.findBorderCells(r.id, bestTarget.id);
-        if (border.length > 0) {
-          const pick = border[(Math.random() * border.length) | 0];
-          const px = pick % this.gridW;
-          const py = (pick / this.gridW) | 0;
-
-          // March AI Regiments into the offensive sector!
-          for (const reg of myRegs) {
-            if (reg.routedTimer <= 0 && (reg.targetX === null || Math.random() < 0.35)) {
-              reg.stance = reg.unitClass === 'CAVALRY' ? 'RAID' : 'ASSAULT';
-              this.orderRegimentMove(reg.id, px, py);
-            }
-          }
-
-          if (outposts.length === 0 && r.gold >= STRUCTURE_COSTS.OUTPOST + 45 && Math.random() < 0.22) {
-            const spot = this.findAiBuildSpot(r.id, 'OUTPOST');
-            if (spot) this.buildStructure(r.id, 'OUTPOST', spot.x, spot.y);
-          }
-
-          const alloc = bestTarget.score > 1.8 ? 0.3 : 0.22;
-          this.launchAttack(r.id, px, py, alloc, true);
-        }
+      const actions = evaluateAiTurn(snapshot, realmSnap, this.rng);
+      for (const action of actions) {
+        this.applyAiAction(r, action, isDemo, snapshot);
       }
     }
-  }
-
-  private findNeighborRealms(realmId: number): number[] {
-    const found = new Set<number>();
-    for (let y = 1; y < this.gridH - 1; y += 2) {
-      const row = y * this.gridW;
-      for (let x = 1; x < this.gridW - 1; x += 2) {
-        const idx = row + x;
-        if (this.owner[idx] !== realmId) continue;
-        const n1 = this.owner[idx - 1];
-        const n2 = this.owner[idx + 1];
-        const n3 = this.owner[idx - this.gridW];
-        const n4 = this.owner[idx + this.gridW];
-        if (n1 > 0 && n1 !== realmId) found.add(n1);
-        if (n2 > 0 && n2 !== realmId) found.add(n2);
-        if (n3 > 0 && n3 !== realmId) found.add(n3);
-        if (n4 > 0 && n4 !== realmId) found.add(n4);
-      }
-    }
-    return Array.from(found);
-  }
-
-  private findAiBuildSpot(
-    realmId: number,
-    type: 'TOWN' | 'FORT' | 'PORT' | 'GARRISON' | 'OUTPOST'
-  ): { x: number; y: number } | null {
-    for (let attempt = 0; attempt < 95; attempt++) {
-      const x = 4 + ((Math.random() * (this.gridW - 8)) | 0);
-      const y = 4 + ((Math.random() * (this.gridH - 8)) | 0);
-      const idx = y * this.gridW + x;
-      if (this.owner[idx] !== realmId) continue;
-      if (type === 'FORT' || type === 'GARRISON' || type === 'OUTPOST') {
-        let nearEnemy = false;
-        for (let dy = -5; dy <= 5; dy += 2) {
-          for (let dx = -5; dx <= 5; dx += 2) {
-            const nx = x + dx;
-            const ny = y + dy;
-            if (nx >= 0 && nx < this.gridW && ny >= 0 && ny < this.gridH) {
-              const o = this.owner[ny * this.gridW + nx];
-              if (o > 0 && o !== realmId) nearEnemy = true;
-            }
-          }
-        }
-        if (!nearEnemy && attempt < 70) continue;
-      }
-      if (this.canPlaceStructure(realmId, type, x, y).ok) {
-        return { x, y };
-      }
-    }
-    return null;
-  }
-
-  private findAiNavalTarget(
-    realmId: number,
-    portX: number,
-    portY: number,
-    avoidPlayer: boolean
-  ): { x: number; y: number } | null {
-    for (let attempt = 0; attempt < 110; attempt++) {
-      const x = 4 + ((Math.random() * (this.gridW - 8)) | 0);
-      const y = 4 + ((Math.random() * (this.gridH - 8)) | 0);
-      const idx = y * this.gridW + x;
-      if (this.map.isCoast[idx] !== 1) continue;
-      const o = this.owner[idx];
-      if (o === realmId) continue;
-      if (avoidPlayer && o === 1) continue;
-      if (o > 0 && this.isPactBlockingAttack(realmId, o)) continue;
-      const d = Math.hypot(x - portX, y - portY);
-      if (d >= 12 && d <= 85) {
-        return { x, y };
-      }
-    }
-    return null;
   }
 
   private recomputeCentroids(): void {
@@ -4800,17 +6433,17 @@ export class GameEngine {
 
   private spawnParticles(x: number, y: number, color: string, count: number): void {
     for (let i = 0; i < count; i++) {
-      const angle = (Math.PI * 2 * i) / count + Math.random() * 0.5;
-      const speed = 2.8 + Math.random() * 7.5;
+      const angle = (Math.PI * 2 * i) / count + this.rng.next() * 0.5;
+      const speed = 2.8 + this.rng.next() * 7.5;
       this.particles.push({
         x,
         y,
         vx: Math.cos(angle) * speed,
         vy: Math.sin(angle) * speed,
         color,
-        size: 1.6 + Math.random() * 2.2,
+        size: 1.6 + this.rng.next() * 2.2,
         age: 0,
-        maxAge: 0.45 + Math.random() * 0.35,
+        maxAge: 0.45 + this.rng.next() * 0.35,
       });
     }
   }
@@ -4935,8 +6568,56 @@ export class GameEngine {
           remainingSec: p.remainingSec,
           breakCountdown: p.breakCountdown,
           brokenByOther: p.brokenByRealmId !== null && p.brokenByRealmId !== 1,
+          expiringSoon: p.status === 'ACTIVE' && p.remainingSec <= PACT_EXPIRY_NOTICE_SEC,
         };
       });
+
+    const playerAlliances = this.alliances
+      .filter((a) => a.realmA === 1 || a.realmB === 1)
+      .map((a) => {
+        const otherId = a.realmA === 1 ? a.realmB : a.realmA;
+        const other = this.getRealm(otherId);
+        return {
+          id: a.id,
+          otherId,
+          otherName: other?.name ?? 'Realm',
+          otherColor: other?.color.border ?? '#94A3B8',
+          status: a.status,
+          breakCountdown: a.breakCountdown,
+          brokenByOther: a.brokenByRealmId !== null && a.brokenByRealmId !== 1,
+        };
+      });
+
+    const playerWars: HudSnapshot['wars'] = [];
+    for (const pair of this.diplomaticPairs.values()) {
+      if (pair.state !== 'WAR' && pair.state !== 'DECLARED') continue;
+      if (pair.realmA !== 1 && pair.realmB !== 1) continue;
+      const otherId = pair.realmA === 1 ? pair.realmB : pair.realmA;
+      const other = this.getRealm(otherId);
+      if (!other || !other.alive) continue;
+      playerWars.push({
+        otherId,
+        otherName: other.name,
+        otherColor: other.color.border,
+        state: pair.state,
+        declaredByPlayer: pair.declaredByRealmId === 1,
+        countdownSec: pair.countdownSec,
+        warExhaustion: Math.round(pair.realmA === 1 ? pair.warExhaustionA : pair.warExhaustionB),
+        enemyWarExhaustion: Math.round(pair.realmA === 1 ? pair.warExhaustionB : pair.warExhaustionA),
+        warDurationSec: pair.warDurationSec,
+      });
+    }
+
+    const coalitionSnaps = this.coalitions.map((c) => ({
+      id: c.id,
+      targetRealmId: c.targetRealmId,
+      targetName: this.getRealm(c.targetRealmId)?.name ?? 'Empire',
+      memberIds: [...c.memberRealmIds],
+      memberNames: c.memberRealmIds
+        .map((id) => this.getRealm(id)?.name)
+        .filter((n): n is string => Boolean(n)),
+      threatScore: Math.round(c.threatScore),
+    }));
 
     const selectedPortStruct =
       this.selectedPortId !== null
@@ -5008,6 +6689,11 @@ export class GameEngine {
       legacyPaths,
       completedLegacyCount,
       diplomacy,
+      playerReputation: Math.round(this.playerReputation),
+      pactsCount: playerPacts.length,
+      alliancesCount: playerAlliances.length,
+      diplomacyLog: this.diplomacyLog.slice(0, 30),
+      diplomaticDispatch: this.diplomaticDispatchQueue[0] ?? null,
       activeEvent: this.activeEvent,
       victoryReason: this.victoryReason,
       crownLeader: top
@@ -5021,6 +6707,8 @@ export class GameEngine {
         : null,
       standings: aliveRealms.slice(0, 6).map((r) => {
         const pact = this.getPactBetween(1, r.id);
+        const alliance = this.getAllianceBetween(1, r.id);
+        const pair = !r.isPlayer ? this.getPairState(1, r.id) : undefined;
         return {
           id: r.id,
           name: r.name,
@@ -5030,9 +6718,15 @@ export class GameEngine {
           isPlayer: r.isPlayer,
           hasPactWithPlayer: pact !== undefined && pact.status === 'ACTIVE',
           pactBreaking: pact !== undefined && pact.status === 'BREAKING',
+          hasAllianceWithPlayer: alliance !== undefined && alliance.status === 'ACTIVE',
+          atWarWithPlayer: pair?.state === 'WAR',
+          declaringOnPlayer: pair?.state === 'DECLARED',
         };
       }),
       pacts: playerPacts,
+      alliances: playerAlliances,
+      wars: playerWars,
+      coalitions: coalitionSnaps,
       selectedPort: selectedPortStruct
         ? {
             id: selectedPortStruct.id,
@@ -5440,9 +7134,14 @@ export class GameEngine {
       (o) => o.attackerId !== target.id && o.targetOwnerId !== target.id
     );
     this.pacts = this.pacts.filter((p) => p.realmA !== target.id && p.realmB !== target.id);
+    this.alliances = this.alliances.filter((a) => a.realmA !== target.id && a.realmB !== target.id);
+    for (const [k, pair] of this.diplomaticPairs) {
+      if (pair.realmA === target.id || pair.realmB === target.id) this.diplomaticPairs.delete(k);
+    }
     this.territoryDirty = true;
     this.recomputeFortAura();
     this.recomputeCentroids();
+    this.syncRealmLegacyFields();
     this.addCallout(target.centroidX, target.centroidY, `${target.name} ERASED`, '#EF4444');
     this.setAlert(`Dissolved ${target.name} back into unclaimed wilderness.`, 'crimson');
   }
@@ -5451,12 +7150,19 @@ export class GameEngine {
     const player = this.getPlayer();
     const target = this.getRealm(targetRealmId);
     if (!player || !target || !target.alive || target.isPlayer) return;
+    if (this.areAtWar(player.id, target.id)) {
+      this.signWhitePeace(player.id, target.id);
+    }
+    const pair = this.getPairState(player.id, target.id);
+    pair.state = 'PEACE';
+    pair.truceRemainingSec = 0;
     const existing = this.getPactBetween(player.id, target.id);
     if (existing) {
       existing.status = 'ACTIVE';
       existing.remainingSec = PACT_DURATION_SEC;
       existing.breakCountdown = 0;
       existing.brokenByRealmId = null;
+      existing.expiryNoticed = false;
     } else {
       this.createPact(player.id, target.id);
     }
@@ -5467,8 +7173,18 @@ export class GameEngine {
 
   public godBreakAllPacts(): void {
     this.pacts = [];
+    this.alliances = [];
+    this.coalitions = [];
+    this.coalitionCooldownUntil.clear();
+    for (const pair of this.diplomaticPairs.values()) {
+      if (pair.state === 'TRUCE') {
+        pair.state = 'PEACE';
+        pair.truceRemainingSec = 0;
+        pair.truceReason = null;
+      }
+    }
     this.territoryDirty = true;
-    this.setAlert('All diplomatic pacts across the atlas have been dissolved.', 'crimson');
+    this.setAlert('All diplomatic pacts & alliances across the atlas have been dissolved.', 'crimson');
     audioEngine.playBetrayalHorn();
   }
 
@@ -5476,6 +7192,16 @@ export class GameEngine {
     const player = this.getPlayer();
     if (!player) return;
     this.offensives = [];
+    this.queuedOrders = [];
+    for (const pair of this.diplomaticPairs.values()) {
+      if (pair.state === 'WAR' || pair.state === 'DECLARED') {
+        pair.state = 'PEACE';
+        pair.countdownSec = 0;
+        pair.warDurationSec = 0;
+        pair.warExhaustionA = 0;
+        pair.warExhaustionB = 0;
+      }
+    }
     for (const r of this.realms) {
       if (r.alive && !r.isPlayer) {
         const existing = this.getPactBetween(player.id, r.id);
@@ -5484,6 +7210,7 @@ export class GameEngine {
           existing.status = 'ACTIVE';
           existing.remainingSec = PACT_DURATION_SEC;
           existing.breakCountdown = 0;
+          existing.expiryNoticed = false;
         }
       }
     }
@@ -5494,13 +7221,15 @@ export class GameEngine {
 
   public godTriggerTotalWar(): void {
     this.pacts = [];
+    this.alliances = [];
     this.territoryDirty = true;
     const alive = this.realms.filter((r) => r.alive);
     for (const r of alive) {
       if (r.isPlayer) continue;
       const others = alive.filter((o) => o.id !== r.id);
       if (others.length === 0) continue;
-      const foe = others[Math.floor(Math.random() * others.length)];
+      const foe = others[Math.floor(this.rng.next() * others.length)];
+      this.declareWar(r.id, foe.id, undefined, true, false, true);
       this.launchAttack(
         r.id,
         Math.round(foe.centroidX),
@@ -5874,22 +7603,54 @@ export class GameEngine {
         }
       }
 
-      // Decay diplomatic timers & drift relations gently toward personality equilibrium
+      // Decay diplomatic timers & recent conquest heat
+      if (this.recentConqueredTiles.has(r.id)) {
+        const cur = this.recentConqueredTiles.get(r.id)!;
+        const next = Math.max(0, cur - Math.max(0.5, cur * 0.012) * dt);
+        if (next <= 0.1) this.recentConqueredTiles.delete(r.id);
+        else this.recentConqueredTiles.set(r.id, next);
+      }
       if (!r.isPlayer) {
         if (r.tradeCharterSec > 0) r.tradeCharterSec = Math.max(0, r.tradeCharterSec - dt);
         if (r.claimFromPlayerSec > 0) r.claimFromPlayerSec = Math.max(0, r.claimFromPlayerSec - dt);
         if (r.culturalExchangeSec > 0) r.culturalExchangeSec = Math.max(0, r.culturalExchangeSec - dt);
-
-        let targetRel = r.personality === 'Diplomat' ? 22 : r.personality === 'Expansionist' ? -14 : 4;
-        if (player && this.getPactBetween(player.id, r.id)) targetRel += 38;
-        if (r.tradeCharterSec > 0) targetRel += 18;
-        if (r.culturalExchangeSec > 0) targetRel += 16;
-        if (r.claimFromPlayerSec > 0) targetRel -= 35;
-
-        const diff = targetRel - r.relationToPlayer;
-        r.relationToPlayer = Math.max(-100, Math.min(100, r.relationToPlayer + diff * 0.012 * dt));
       }
     }
+
+    // Decay claims & grudges
+    for (const [k, rem] of this.claims) {
+      const next = rem - dt;
+      if (next <= 0) this.claims.delete(k);
+      else this.claims.set(k, next);
+    }
+    for (let i = this.grudges.length - 1; i >= 0; i--) {
+      this.grudges[i].remainingSec -= dt;
+      if (this.grudges[i].remainingSec <= 0) this.grudges.splice(i, 1);
+    }
+
+    // Drift N×N relations gently toward personality equilibrium + diplomatic modifiers
+    for (const r of this.realms) {
+      if (!r.alive || r.isPlayer) continue;
+      const baseEq = PERSONALITY_EQUILIBRIUM[r.personality];
+      for (const other of this.realms) {
+        if (!other.alive || other.id === r.id) continue;
+        let targetRel = baseEq;
+        if (this.getPactBetween(r.id, other.id)) targetRel += 38;
+        if (this.hasMilitaryAlliance(r.id, other.id)) targetRel += 48;
+        if (other.isPlayer) {
+          if (r.tradeCharterSec > 0) targetRel += 18;
+          if (r.culturalExchangeSec > 0) targetRel += 16;
+          targetRel += Math.max(-18, Math.min(18, this.playerReputation * 0.25));
+        }
+        if (this.getClaimSec(other.id, r.id) > 0) targetRel -= 35;
+        if (this.areAtWar(r.id, other.id)) targetRel -= 45;
+
+        const cur = this.getRelation(r.id, other.id);
+        const diff = targetRel - cur;
+        this.setRelation(r.id, other.id, cur + diff * 0.012 * dt);
+      }
+    }
+    this.syncRealmLegacyFields();
 
     // Track Legacy Path completions & unlock permanent Golden Age bonuses for the player
     if (!isDemo && player && player.alive) {
@@ -5913,7 +7674,7 @@ export class GameEngine {
         this.nextEventTimer -= dt;
         if (this.nextEventTimer <= 0) {
           this.triggerNextNarrativeEvent(cal.config.label, cal.year);
-          this.nextEventTimer = 78 + Math.random() * 28;
+          this.nextEventTimer = 78 + this.rng.next() * 28;
         }
       }
     }
@@ -5923,7 +7684,7 @@ export class GameEngine {
     const unused = NARRATIVE_EVENTS.filter((e) => !this.usedEventIds.has(e.id));
     const pool = unused.length > 0 ? unused : NARRATIVE_EVENTS;
     if (unused.length === 0) this.usedEventIds.clear();
-    const chosen = pool[Math.floor(Math.random() * pool.length)];
+    const chosen = pool[Math.floor(this.rng.next() * pool.length)];
     this.usedEventIds.add(chosen.id);
     this.activeEvent = {
       uid: this.eventSeq++,
@@ -6016,8 +7777,8 @@ export class GameEngine {
     });
   }
 
-  private getRelationLabel(rel: number, hasPact: boolean): DiplomaticLedgerEntry['relationLabel'] {
-    if (hasPact || rel >= 55) return 'Allied';
+  private getRelationLabel(rel: number, hasAgreement: boolean): DiplomaticLedgerEntry['relationLabel'] {
+    if (hasAgreement || rel >= 55) return 'Allied';
     if (rel >= 20) return 'Cordial';
     if (rel >= -15) return 'Neutral';
     if (rel >= -45) return 'Wary';
@@ -6025,12 +7786,18 @@ export class GameEngine {
   }
 
   public buildDiplomaticLedger(player: Realm, totalLand: number): DiplomaticLedgerEntry[] {
+    const spatial = this.getCachedSpatialData();
+    const playerNeighbors = spatial.neighborsByRealm.get(player.id);
     const entries: DiplomaticLedgerEntry[] = [];
+    const playerCoalition = this.coalitions.find((c) => c.memberRealmIds.includes(player.id));
     for (const r of this.realms) {
       if (!r.alive || r.isPlayer) continue;
       const pact = this.getPactBetween(player.id, r.id);
-      const bordersPlayer = this.findBorderCells(player.id, r.id).length > 0;
-      const rel = Math.round(r.relationToPlayer);
+      const alliance = this.getAllianceBetween(player.id, r.id);
+      const pair = this.getPairState(player.id, r.id);
+      const bordersPlayer = Boolean(playerNeighbors?.has(r.id));
+      const rel = Math.round(this.getRelation(r.id, player.id));
+      const warExh = pair.realmA === 1 ? pair.warExhaustionB : pair.warExhaustionA;
       entries.push({
         realmId: r.id,
         name: r.name,
@@ -6040,15 +7807,36 @@ export class GameEngine {
         troops: Math.floor(r.troops),
         stability: Math.round(r.stability),
         relation: rel,
-        relationLabel: this.getRelationLabel(rel, pact?.status === 'ACTIVE'),
+        relationLabel: this.getRelationLabel(
+          rel,
+          pact?.status === 'ACTIVE' || alliance?.status === 'ACTIVE'
+        ),
         hasPact: Boolean(pact && pact.status === 'ACTIVE'),
         pactBreaking: Boolean(pact && pact.status === 'BREAKING'),
+        hasAlliance: Boolean(alliance && alliance.status === 'ACTIVE'),
+        allianceBreaking: Boolean(alliance && alliance.status === 'BREAKING'),
         hasTradeCharter: r.tradeCharterSec > 0,
-        hasClaim: r.claimFromPlayerSec > 0,
+        hasClaim: this.getClaimSec(player.id, r.id) > 0,
+        hasClaimOnPlayer: this.getClaimSec(r.id, player.id) > 0,
         bordersPlayer,
+        diplomaticState: pair.state,
+        declaredById: pair.declaredByRealmId,
+        declareCountdownSec: pair.countdownSec,
+        truceRemainingSec: pair.truceRemainingSec,
+        truceReason: pair.truceReason,
+        warExhaustion: Math.round(warExh),
+        inCoalitionAgainstPlayer: this.coalitions.some(
+          (c) => c.targetRealmId === 1 && c.memberRealmIds.includes(r.id)
+        ),
+        inSameCoalition: Boolean(playerCoalition && playerCoalition.memberRealmIds.includes(r.id)),
+        intentNote: this.getIntentNoteForPlayer(r.id),
+        grudgeNote: this.getGrudgeNote(r.id, player.id),
       });
     }
     entries.sort((a, b) => {
+      const aWar = a.diplomaticState === 'WAR' || a.diplomaticState === 'DECLARED' ? 1 : 0;
+      const bWar = b.diplomaticState === 'WAR' || b.diplomaticState === 'DECLARED' ? 1 : 0;
+      if (aWar !== bWar) return bWar - aWar;
       if (a.bordersPlayer !== b.bordersPlayer) return a.bordersPlayer ? -1 : 1;
       return b.landPct - a.landPct;
     });
@@ -6162,32 +7950,43 @@ export class GameEngine {
     if (action === 'CULTURAL_EXCHANGE') {
       if (!freeInf) player.influence -= cost;
       target.culturalExchangeSec = 140;
-      target.relationToPlayer = Math.min(100, target.relationToPlayer + 22);
+      this.adjustRelation(target.id, player.id, 22);
       this.setAlert(`Cultural Exchange signed with ${target.name} (+0.55 Sci/Cul/s & +22 Relations).`, 'azure');
       audioEngine.playPactSigned();
       return true;
     }
 
     if (action === 'TRADE_CHARTER') {
-      if (target.relationToPlayer < -35 && !this.godMode.forceAcceptPacts) {
+      if (this.getRelation(target.id, player.id) < -35 && !this.godMode.forceAcceptPacts) {
         this.setAlert(`${target.name} is too hostile for a Trade Charter (need Relations ≥ -35).`, 'crimson');
         return false;
       }
       if (!freeInf) player.influence -= cost;
       target.tradeCharterSec = 180;
-      target.relationToPlayer = Math.min(100, target.relationToPlayer + 14);
+      this.adjustRelation(target.id, player.id, 14);
       this.setAlert(`Royal Trade Charter opened with ${target.name} — Caravans & Sea Convoys active!`, 'gold');
       audioEngine.playPactSigned();
       return true;
     }
 
     if (action === 'FORMAL_PACT') {
+      if (this.areAtWar(player.id, target.id)) {
+        this.setAlert(`Currently at war with ${target.name} — Sue for Peace first.`, 'crimson');
+        return false;
+      }
       const existing = this.getPactBetween(player.id, target.id);
       if (existing && existing.status === 'ACTIVE') {
         this.setAlert(`Already bound by an active Pact with ${target.name}.`, 'azure');
         return false;
       }
-      if (target.relationToPlayer < -20 && !this.godMode.forceAcceptPacts) {
+      const playerPactCount = this.pacts.filter(
+        (p) => p.realmA === player.id || p.realmB === player.id
+      ).length;
+      if (playerPactCount >= MAX_PLAYER_PACTS) {
+        this.setAlert(`Maximum ${MAX_PLAYER_PACTS} active pacts allowed at once.`, 'gold');
+        return false;
+      }
+      if (this.getRelation(target.id, player.id) < -20 && !this.godMode.forceAcceptPacts) {
         this.setAlert(`${target.name} refuses a Pact — improve relations above -20 first.`, 'crimson');
         return false;
       }
@@ -6200,12 +7999,24 @@ export class GameEngine {
       return true;
     }
 
+    if (action === 'RENEW_PACT') {
+      const existing = this.getPactBetween(player.id, target.id);
+      if (!existing || existing.status !== 'ACTIVE') return false;
+      existing.remainingSec = PACT_DURATION_SEC;
+      existing.expiryNoticed = false;
+      this.adjustRelation(target.id, player.id, 8);
+      this.setAlert(`Pact with ${target.name} renewed for 3 minutes!`, 'emerald');
+      audioEngine.playPactSigned();
+      return true;
+    }
+
     if (action === 'FABRICATE_CLAIM') {
       if (!freeInf) player.influence -= cost;
-      target.claimFromPlayerSec = 180;
-      target.relationToPlayer = Math.max(-100, target.relationToPlayer - 20);
+      this.setClaim(player.id, target.id, 180);
+      this.adjustRelation(target.id, player.id, -20);
+      this.addGrudge(target.id, player.id, 'CLAIM', 22, 220);
       this.setAlert(
-        `Casus Belli fabricated against ${target.name} (+10% assault force, -50% War Weariness).`,
+        `Casus Belli fabricated against ${target.name} (+10% assault force, waives claimless war penalty).`,
         'gold'
       );
       audioEngine.playOrderAttack();
@@ -6215,11 +8026,143 @@ export class GameEngine {
     if (action === 'INCITE_UNREST') {
       if (!freeInf) player.influence -= cost;
       target.stability = Math.max(5, target.stability - 24);
-      target.relationToPlayer = Math.max(-100, target.relationToPlayer - 28);
+      this.adjustRelation(target.id, player.id, -28);
+      this.addGrudge(target.id, player.id, 'UNREST', 24, 240);
       this.addCallout(target.centroidX, Math.max(4, target.centroidY - 3), 'UNREST INCITED -24', '#F87171');
       this.setAlert(`Agents incited provincial unrest in ${target.name} (Stability now ${Math.round(target.stability)}%).`, 'crimson');
       audioEngine.playBetrayalHorn();
       return true;
+    }
+
+    if (action === 'DECLARE_WAR') {
+      return this.declareWar(player.id, target.id, undefined, true, false, false);
+    }
+
+    if (action === 'SUE_FOR_PEACE') {
+      const pair = this.getPairState(player.id, target.id);
+      if (pair.state !== 'WAR' && pair.state !== 'DECLARED') {
+        this.setAlert(`Not currently at war with ${target.name}.`, 'gold');
+        return false;
+      }
+      if (pair.state === 'DECLARED' && !this.godMode.forceAcceptPacts) {
+        this.setAlert(`War countdown hasn't opened yet — wait for hostilities or fight first.`, 'gold');
+        return false;
+      }
+      const aiExh = pair.realmA === target.id ? pair.warExhaustionA : pair.warExhaustionB;
+      const playerExh = pair.realmA === 1 ? pair.warExhaustionA : pair.warExhaustionB;
+      const playerStrengthRatio = player.troops / Math.max(90, target.troops);
+      const targetSnap: AiRealmSnapshot = {
+        id: target.id,
+        name: target.name,
+        isPlayer: target.isPlayer,
+        isMinor: target.isMinor,
+        personality: target.personality,
+        troops: target.troops,
+        maxTroops: target.maxTroops,
+        gold: target.gold,
+        influence: target.influence,
+        tileCount: target.tileCount,
+        capitalIdx: target.capitalIdx,
+        centroidX: target.centroidX,
+        centroidY: target.centroidY,
+        alive: target.alive,
+        caravanIncomePerMin: target.caravanIncomePerMin,
+        seaTradeIncomePerMin: target.seaTradeIncomePerMin,
+        stability: target.stability,
+        recentConqueredTiles: this.recentConqueredTiles.get(target.id) ?? 0,
+      };
+      if (
+        this.isTutorialMode ||
+        shouldAcceptPeace(targetSnap, aiExh, playerExh, playerStrengthRatio, this.godMode.forceAcceptPacts)
+      ) {
+        return this.signWhitePeace(player.id, target.id);
+      }
+      this.setAlert(
+        `${target.name} refuses peace yet (their War Exhaustion: ${Math.round(aiExh)}%). Keep holding or inflicting losses!`,
+        'crimson'
+      );
+      return false;
+    }
+
+    if (action === 'FORM_ALLIANCE') {
+      if (this.areAtWar(player.id, target.id)) {
+        this.setAlert(`Cannot ally with ${target.name} while at war.`, 'crimson');
+        return false;
+      }
+      const existing = this.getAllianceBetween(player.id, target.id);
+      if (existing) {
+        this.setAlert(`Already allied with ${target.name}.`, 'azure');
+        return false;
+      }
+      const allyCount = this.alliances.filter((a) => a.realmA === 1 || a.realmB === 1).length;
+      if (allyCount >= MAX_PLAYER_ALLIANCES) {
+        this.setAlert(`Maximum ${MAX_PLAYER_ALLIANCES} military alliances allowed at once.`, 'gold');
+        return false;
+      }
+      const rel = this.getRelation(target.id, player.id);
+      if (rel < ALLIANCE_MIN_RELATION && !this.godMode.forceAcceptPacts) {
+        this.setAlert(`${target.name} requires Relations ≥ +${ALLIANCE_MIN_RELATION} for a Military Alliance.`, 'crimson');
+        return false;
+      }
+      const playerSnap: AiRealmSnapshot = {
+        id: player.id,
+        name: player.name,
+        isPlayer: player.isPlayer,
+        isMinor: player.isMinor,
+        personality: player.personality,
+        troops: player.troops,
+        maxTroops: player.maxTroops,
+        gold: player.gold,
+        influence: player.influence,
+        tileCount: player.tileCount,
+        capitalIdx: player.capitalIdx,
+        centroidX: player.centroidX,
+        centroidY: player.centroidY,
+        alive: player.alive,
+        caravanIncomePerMin: player.caravanIncomePerMin,
+        seaTradeIncomePerMin: player.seaTradeIncomePerMin,
+        stability: player.stability,
+        recentConqueredTiles: 0,
+      };
+      const targetSnap: AiRealmSnapshot = {
+        ...playerSnap,
+        id: target.id,
+        name: target.name,
+        isPlayer: target.isPlayer,
+        isMinor: target.isMinor,
+        personality: target.personality,
+        troops: target.troops,
+        maxTroops: target.maxTroops,
+        tileCount: target.tileCount,
+      };
+      const threatPresent = this.coalitions.length > 0 || (this.getCachedSpatialData().threatScores.get(target.id) ?? 0) > 25;
+      const acc = shouldAcceptAlliance(playerSnap, targetSnap, rel, threatPresent, this.godMode.forceAcceptPacts);
+      if (!acc.ok) {
+        this.setAlert(acc.reason ?? `${target.name} declined the Alliance.`, 'crimson');
+        return false;
+      }
+      if (!freeInf) player.influence -= cost;
+      return this.formAlliance(player.id, target.id);
+    }
+
+    if (action === 'BREAK_ALLIANCE') {
+      const al = this.getAllianceBetween(player.id, target.id);
+      if (!al || al.status !== 'ACTIVE') return false;
+      return this.breakAllianceById(al.id, player.id);
+    }
+
+    if (action === 'CALL_ALLY_OFFENSIVE') {
+      // Find first active enemy at war with player that ally isn't already fighting
+      for (const pair of this.diplomaticPairs.values()) {
+        if (pair.state !== 'WAR') continue;
+        if (pair.realmA !== 1 && pair.realmB !== 1) continue;
+        const enemyId = pair.realmA === 1 ? pair.realmB : pair.realmA;
+        if (!this.areAtWar(target.id, enemyId)) {
+          return this.callAllyToOffensiveWar(1, target.id, enemyId);
+        }
+      }
+      this.setAlert('No active war enemy to call your ally against.', 'gold');
+      return false;
     }
 
     return false;
@@ -6261,7 +8204,7 @@ export class GameEngine {
     if (choice.allRelationsDelta) {
       for (const r of this.realms) {
         if (r.alive && !r.isPlayer) {
-          r.relationToPlayer = Math.max(-100, Math.min(100, r.relationToPlayer + choice.allRelationsDelta));
+          this.adjustRelation(r.id, 1, choice.allRelationsDelta);
         }
       }
     }
@@ -6301,9 +8244,11 @@ export class GameEngine {
     const carriedElapsed = this.elapsedSec;
     const carriedConquered = Array.from(new Set<MapId>([...this.conqueredTheaters, originId]));
     const carriedName = prevPlayer.name;
+    const carriedReputation = this.playerReputation;
 
     // Reset world cleanly onto the expanded theater (automatically adopts Stage III 280x175 or Stage IV 360x210!)
     this.resetWorld(targetMapId, this.difficultyId, false);
+    this.playerReputation = carriedReputation;
     this.campaignStage = targetMeta.stage;
     this.originMapId = originId;
     this.conqueredTheaters = carriedConquered;
@@ -6432,6 +8377,7 @@ export class GameEngine {
     }
     this.realms.push(player);
     this.addStructure('CAPITAL', 1, capX, capY);
+    this.initRelationsForRealm(player);
 
     // Place 2-3 strategic Coastal Ports on the unified homeland shoreline so naval invasions work immediately!
     const resScale = this.gridW / 200;
@@ -6499,6 +8445,7 @@ export class GameEngine {
     this.territoryDirty = true;
     this.recomputeFortAura();
     this.recomputeCentroids();
+    this.syncRealmLegacyFields();
     this.triggerShake(6.5, 0.32);
     this.setAlert(
       `Stage ${targetMeta.stage} Atlas Expanded! Unified ${currentMeta.name} now enters ${targetMeta.name} (${this.gridW}×${this.gridH})!`,
@@ -6538,7 +8485,7 @@ export class GameEngine {
     }
 
     return {
-      version: 1,
+      version: 2,
       slotId,
       slotName,
       isAutoSave,
@@ -6571,11 +8518,27 @@ export class GameEngine {
       usedEventIds: Array.from(this.usedEventIds),
       completedLegacies: Array.from(this.completedLegacies),
       milestones: { ...this.milestones },
+      diplomaticPairs: Array.from(this.diplomaticPairs.values()).map((p) => ({ ...p })),
+      relations: Array.from(this.relations.entries()),
+      claims: Array.from(this.claims.entries()),
+      grudges: JSON.parse(JSON.stringify(this.grudges)) as GrudgeEntry[],
+      alliances: JSON.parse(JSON.stringify(this.alliances)) as DiplomaticAlliance[],
+      coalitions: JSON.parse(JSON.stringify(this.coalitions)) as Coalition[],
+      aiMemory: Array.from(this.aiMemory.entries()).map(([k, v]) => [k, { ...v }]),
+      playerReputation: this.playerReputation,
+      diplomacyLog: JSON.parse(JSON.stringify(this.diplomacyLog)) as DiplomacyLogEntry[],
+      queuedOrders: JSON.parse(JSON.stringify(this.queuedOrders)) as QueuedAttackOrder[],
+      diplomaticDispatchQueue: JSON.parse(
+        JSON.stringify(this.diplomaticDispatchQueue)
+      ) as DiplomaticDispatch[],
     };
   }
 
-  public importSaveData(save: CampaignSaveData): boolean {
-    if (!save || save.version !== 1 || !Array.isArray(save.ownerRle)) return false;
+  public importSaveData(rawSave: CampaignSaveData): boolean {
+    if (!rawSave || (rawSave.version !== 1 && rawSave.version !== 2) || !Array.isArray(rawSave.ownerRle)) {
+      return false;
+    }
+    const save = migrateSaveData(rawSave);
 
     this.resetWorld(save.mapId, save.difficultyId, save.isTutorialMode);
 
@@ -6614,7 +8577,28 @@ export class GameEngine {
     this.completedLegacies = new Set(save.completedLegacies ?? []);
     this.milestones = { ...this.milestones, ...(save.milestones ?? {}) };
 
+    this.playerReputation = save.playerReputation ?? 0;
+    this.diplomaticPairs.clear();
+    for (const pair of save.diplomaticPairs ?? []) {
+      this.diplomaticPairs.set(pairKey(pair.realmA, pair.realmB), { ...pair });
+    }
+    this.relations = new Map(save.relations ?? []);
+    this.claims = new Map(save.claims ?? []);
+    this.grudges = JSON.parse(JSON.stringify(save.grudges ?? [])) as GrudgeEntry[];
+    this.alliances = JSON.parse(JSON.stringify(save.alliances ?? [])) as DiplomaticAlliance[];
+    this.coalitions = JSON.parse(JSON.stringify(save.coalitions ?? [])) as Coalition[];
+    this.aiMemory = new Map(
+      (save.aiMemory ?? []).map(([k, v]) => [k, { ...v } as AiRealmMemory])
+    );
+    this.diplomacyLog = JSON.parse(JSON.stringify(save.diplomacyLog ?? [])) as DiplomacyLogEntry[];
+    this.queuedOrders = JSON.parse(JSON.stringify(save.queuedOrders ?? [])) as QueuedAttackOrder[];
+    this.diplomaticDispatchQueue = JSON.parse(
+      JSON.stringify(save.diplomaticDispatchQueue ?? [])
+    ) as DiplomaticDispatch[];
+    this.syncRealmLegacyFields();
+
     // Rebuild cached derived fields cleanly
+    this.spatialCache.invalidate();
     this.territoryDirty = true;
     this.recomputeFortAura();
     for (const r of this.realms) {

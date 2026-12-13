@@ -377,8 +377,8 @@ export const SovereignVaultDrawer: React.FC<SovereignVaultDrawerProps> = ({
                     },
                     {
                       key: 'forceAcceptPacts' as const,
-                      label: 'Force Pact Acceptance',
-                      hint: 'Every kingdom accepts your truce immediately',
+                      label: 'Force Diplomatic Acceptance',
+                      hint: 'AI realms always accept Pacts, Alliances, Peace, and Calls to Arms',
                     },
                   ]
                 ).map(({ key, label, hint }) => {

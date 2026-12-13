@@ -49,8 +49,11 @@ interface RealmVectorCache {
 }
 
 interface PactBorderSegments {
+  allianceSegments: Array<[number, number, number, number]>;
   activeSegments: Array<[number, number, number, number]>;
   breakingSegments: Array<[number, number, number, number]>;
+  declaredSegments: Array<[number, number, number, number]>;
+  warSegments: Array<[number, number, number, number]>;
 }
 
 const MS_SEGMENTS: ReadonlyArray<ReadonlyArray<[number, number]>> = [
@@ -204,7 +207,13 @@ export class TacticalAtlasRenderer {
   private prevRealmHashes = new Int32Array(32);
   private lastSmoothPasses = -1;
   private realmVectors: RealmVectorCache[] = [];
-  private pactBorders: PactBorderSegments = { activeSegments: [], breakingSegments: [] };
+  private pactBorders: PactBorderSegments = {
+    allianceSegments: [],
+    activeSegments: [],
+    breakingSegments: [],
+    declaredSegments: [],
+    warSegments: [],
+  };
   private territoryRebuildTimer = 0;
   private time = 0;
 
@@ -596,15 +605,42 @@ export class TacticalAtlasRenderer {
     }
     this.realmVectors = nextVectors;
 
+    const allianceSegments: Array<[number, number, number, number]> = [];
     const activeSegments: Array<[number, number, number, number]> = [];
     const breakingSegments: Array<[number, number, number, number]> = [];
+    const declaredSegments: Array<[number, number, number, number]> = [];
+    const warSegments: Array<[number, number, number, number]> = [];
 
-    if (engine.pacts.length > 0) {
-      const pactLookup = new Map<number, 'ACTIVE' | 'BREAKING'>();
-      for (const p of engine.pacts) {
-        pactLookup.set(p.realmA * 64 + p.realmB, p.status);
-        pactLookup.set(p.realmB * 64 + p.realmA, p.status);
-      }
+    const pairBorderType = new Map<string, 'ALLY' | 'PACT_ACTIVE' | 'BREAKING' | 'DECLARED' | 'WAR'>();
+    const borderKey = (a: number, b: number) => (a < b ? `${a}:${b}` : `${b}:${a}`);
+
+    for (const pair of engine.diplomaticPairs.values()) {
+      if (pair.state === 'WAR') pairBorderType.set(borderKey(pair.realmA, pair.realmB), 'WAR');
+      else if (pair.state === 'DECLARED') pairBorderType.set(borderKey(pair.realmA, pair.realmB), 'DECLARED');
+    }
+    for (const p of engine.pacts) {
+      pairBorderType.set(borderKey(p.realmA, p.realmB), p.status === 'ACTIVE' ? 'PACT_ACTIVE' : 'BREAKING');
+    }
+    for (const al of engine.alliances) {
+      pairBorderType.set(borderKey(al.realmA, al.realmB), al.status === 'ACTIVE' ? 'ALLY' : 'BREAKING');
+    }
+
+    if (pairBorderType.size > 0) {
+      const pushSegment = (
+        kind: 'ALLY' | 'PACT_ACTIVE' | 'BREAKING' | 'DECLARED' | 'WAR' | undefined,
+        x1: number,
+        y1: number,
+        x2: number,
+        y2: number
+      ) => {
+        if (!kind) return;
+        const seg: [number, number, number, number] = [x1, y1, x2, y2];
+        if (kind === 'ALLY') allianceSegments.push(seg);
+        else if (kind === 'PACT_ACTIVE') activeSegments.push(seg);
+        else if (kind === 'BREAKING') breakingSegments.push(seg);
+        else if (kind === 'DECLARED') declaredSegments.push(seg);
+        else warSegments.push(seg);
+      };
 
       for (let y = 0; y < gridH - 1; y++) {
         const row = y * gridW;
@@ -614,21 +650,23 @@ export class TacticalAtlasRenderer {
 
           const right = owner[row + x + 1];
           if (right > 0 && right !== o) {
-            const st = pactLookup.get(o * 64 + right);
-            if (st === 'ACTIVE') activeSegments.push([x + 1, y, x + 1, y + 1]);
-            else if (st === 'BREAKING') breakingSegments.push([x + 1, y, x + 1, y + 1]);
+            pushSegment(pairBorderType.get(borderKey(o, right)), x + 1, y, x + 1, y + 1);
           }
           const down = owner[row + gridW + x];
           if (down > 0 && down !== o) {
-            const st = pactLookup.get(o * 64 + down);
-            if (st === 'ACTIVE') activeSegments.push([x, y + 1, x + 1, y + 1]);
-            else if (st === 'BREAKING') breakingSegments.push([x, y + 1, x + 1, y + 1]);
+            pushSegment(pairBorderType.get(borderKey(o, down)), x, y + 1, x + 1, y + 1);
           }
         }
       }
     }
 
-    this.pactBorders = { activeSegments, breakingSegments };
+    this.pactBorders = {
+      allianceSegments,
+      activeSegments,
+      breakingSegments,
+      declaredSegments,
+      warSegments,
+    };
     engine.territoryDirty = false;
   }
 
@@ -783,30 +821,37 @@ export class TacticalAtlasRenderer {
       ctx.stroke(this.landPath);
     }
 
-    if (this.pactBorders.activeSegments.length > 0) {
+    const strokeBorderGroup = (
+      segments: Array<[number, number, number, number]>,
+      style: string,
+      width: number,
+      dash: number[] = []
+    ) => {
+      if (segments.length === 0) return;
       ctx.beginPath();
-      for (const [x1, y1, x2, y2] of this.pactBorders.activeSegments) {
+      for (const [x1, y1, x2, y2] of segments) {
         ctx.moveTo(x1, y1);
         ctx.lineTo(x2, y2);
       }
-      ctx.strokeStyle = '#34D399';
-      ctx.lineWidth = 2.8 / scale;
-      ctx.setLineDash([4 / scale, 4 / scale]);
+      ctx.strokeStyle = style;
+      ctx.lineWidth = width;
+      ctx.setLineDash(dash);
       ctx.stroke();
-      ctx.setLineDash([]);
-    }
+      if (dash.length > 0) ctx.setLineDash([]);
+    };
 
-    if (this.pactBorders.breakingSegments.length > 0) {
-      const pulse = 0.55 + 0.45 * Math.sin(this.time * 10);
-      ctx.beginPath();
-      for (const [x1, y1, x2, y2] of this.pactBorders.breakingSegments) {
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(x2, y2);
-      }
-      ctx.strokeStyle = `rgba(239, 68, 68, ${pulse.toFixed(2)})`;
-      ctx.lineWidth = 3.4 / scale;
-      ctx.stroke();
-    }
+    const pulse = 0.55 + 0.45 * Math.sin(this.time * 10);
+    strokeBorderGroup(this.pactBorders.warSegments, 'rgba(239, 68, 68, 0.85)', 2.5 / scale);
+    strokeBorderGroup(this.pactBorders.allianceSegments, '#10B981', 3.0 / scale);
+    strokeBorderGroup(
+      this.pactBorders.allianceSegments,
+      'rgba(251, 191, 36, 0.85)',
+      1.8 / scale,
+      [5 / scale, 5 / scale]
+    );
+    strokeBorderGroup(this.pactBorders.activeSegments, '#34D399', 2.8 / scale, [4 / scale, 4 / scale]);
+    strokeBorderGroup(this.pactBorders.declaredSegments, `rgba(245, 158, 11, ${pulse.toFixed(2)})`, 3.2 / scale);
+    strokeBorderGroup(this.pactBorders.breakingSegments, `rgba(239, 68, 68, ${pulse.toFixed(2)})`, 3.4 / scale);
 
     ctx.restore();
 
@@ -2015,16 +2060,48 @@ export class TacticalAtlasRenderer {
       ctx.fillText(troopStr, sx, sy + 8);
 
       if (!r.isPlayer && engine.phase === 'PLAYING') {
+        const alliance = engine.getAllianceBetween(1, r.id);
         const pact = engine.getPactBetween(1, r.id);
-        if (pact) {
-          const pText =
+        const pair = engine.getPairState(1, r.id);
+        const inCoalition = engine.coalitions.some(
+          (c) => c.targetRealmId === 1 && c.memberRealmIds.includes(r.id)
+        );
+        let badgeText = '';
+        let badgeColor = '#94A3B8';
+
+        if (pair.state === 'WAR') {
+          badgeText = 'WAR';
+          badgeColor = '#F87171';
+        } else if (pair.state === 'DECLARED') {
+          badgeText = `WAR ${Math.ceil(pair.countdownSec)}s`;
+          badgeColor = '#FBBF24';
+        } else if (alliance) {
+          badgeText =
+            alliance.status === 'ACTIVE'
+              ? 'ALLY'
+              : `ALLY BREAK ${Math.ceil(alliance.breakCountdown)}s`;
+          badgeColor = alliance.status === 'ACTIVE' ? '#10B981' : '#F87171';
+        } else if (pact) {
+          badgeText =
             pact.status === 'ACTIVE'
               ? `PACT ${Math.ceil(pact.remainingSec)}s`
               : `BREAK ${Math.ceil(pact.breakCountdown)}s`;
+          badgeColor = pact.status === 'ACTIVE' ? '#34D399' : '#F87171';
+        } else if (pair.state === 'TRUCE') {
+          badgeText = `TRUCE ${Math.ceil(pair.truceRemainingSec)}s`;
+          badgeColor = '#38BDF8';
+        }
+
+        if (inCoalition) {
+          badgeText = badgeText ? `${badgeText} · COALITION` : 'COALITION';
+          if (badgeColor === '#94A3B8') badgeColor = '#F87171';
+        }
+
+        if (badgeText) {
           ctx.font = '600 9px "JetBrains Mono", monospace';
-          ctx.strokeText(pText, sx, sy + 20);
-          ctx.fillStyle = pact.status === 'ACTIVE' ? '#34D399' : '#F87171';
-          ctx.fillText(pText, sx, sy + 20);
+          ctx.strokeText(badgeText, sx, sy + 20);
+          ctx.fillStyle = badgeColor;
+          ctx.fillText(badgeText, sx, sy + 20);
         }
       }
       ctx.restore();
@@ -2564,16 +2641,45 @@ export class TacticalAtlasRenderer {
         if (!r.alive || r.isPlayer) continue;
         const cx = toScreenX(r.centroidX + 0.5);
         const cy = toScreenY(r.centroidY + 0.5);
-        ctx.strokeStyle = 'rgba(248, 250, 252, 0.45)';
-        ctx.lineWidth = 1;
+        const mem = engine.aiMemory.get(r.id);
+        const postureColor =
+          mem?.posture === 'ATTACK' || mem?.posture === 'RAID'
+            ? '#F87171'
+            : mem?.posture === 'PREPARE_WAR'
+              ? '#FBBF24'
+              : mem?.posture === 'DEFEND'
+                ? '#38BDF8'
+                : '#34D399';
+
+        if (mem && mem.intentFocusX !== null && mem.intentFocusY !== null) {
+          const fx = toScreenX(mem.intentFocusX + 0.5);
+          const fy = toScreenY(mem.intentFocusY + 0.5);
+          ctx.strokeStyle = postureColor;
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([5, 4]);
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(fx, fy);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = postureColor;
+          ctx.beginPath();
+          ctx.arc(fx, fy, 3.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        ctx.strokeStyle = postureColor;
+        ctx.lineWidth = 1.2;
         ctx.beginPath();
         ctx.arc(cx, cy, 5, 0, Math.PI * 2);
         ctx.stroke();
 
-        const tag = `${r.personality} · ${Math.floor(r.gold)}g`;
-        ctx.fillStyle = 'rgba(9, 17, 30, 0.86)';
-        ctx.fillRect(cx - 44, cy + 23, 88, 13);
-        ctx.fillStyle = '#E2E8F0';
+        const summary = mem ? `[${mem.posture}] ${mem.intentSummary}` : r.personality;
+        const tag = `${r.personality} · ${summary}`;
+        const boxW = Math.max(96, tag.length * 5.2 + 12);
+        ctx.fillStyle = 'rgba(9, 17, 30, 0.9)';
+        ctx.fillRect(cx - boxW / 2, cy + 23, boxW, 13);
+        ctx.fillStyle = postureColor;
         ctx.fillText(tag, cx, cy + 32);
       }
 

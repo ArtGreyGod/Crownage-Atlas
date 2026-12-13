@@ -994,6 +994,106 @@ function buildOrganicBiomePolygon(
 
 const mapCache = new Map<MapId, GeneratedMap>();
 
+function scanlineFillPolygons(
+  gridW: number,
+  gridH: number,
+  polygons: ReadonlyArray<ReadonlyArray<[number, number]>>,
+  onSpan: (rowOffset: number, xStart: number, xEnd: number) => void
+): void {
+  for (let y = 0; y < gridH; y++) {
+    const py = y + 0.5;
+    const xs: number[] = [];
+    for (const poly of polygons) {
+      const n = poly.length;
+      if (n < 3) continue;
+      for (let i = 0, j = n - 1; i < n; j = i++) {
+        const x1 = poly[j][0];
+        const y1 = poly[j][1];
+        const x2 = poly[i][0];
+        const y2 = poly[i][1];
+        if ((y1 <= py && y2 > py) || (y2 <= py && y1 > py)) {
+          xs.push(x1 + ((py - y1) / (y2 - y1)) * (x2 - x1));
+        }
+      }
+    }
+    if (xs.length < 2) continue;
+    xs.sort((a, b) => a - b);
+    const rowOffset = y * gridW;
+    for (let i = 0; i + 1 < xs.length; i += 2) {
+      const xStart = Math.max(0, Math.ceil(xs[i] - 0.5));
+      const xEnd = Math.min(gridW - 1, Math.floor(xs[i + 1] - 0.5));
+      if (xStart <= xEnd) {
+        onSpan(rowOffset, xStart, xEnd);
+      }
+    }
+  }
+}
+
+/**
+ * Pure-TS scanline rasterizer matching browser offscreen canvas even-odd land & biome filling
+ * so headless simulations and Vitest suites generate maps without a DOM.
+ */
+function rasterizeMapHeadless(
+  gridW: number,
+  gridH: number,
+  landRings: ReadonlyArray<ReadonlyArray<[number, number]>>,
+  clipPolygon: ReadonlyArray<[number, number]> | null,
+  biomeZones: ReadonlyArray<GeoFeatureZone>,
+  terrain: Uint8Array
+): number {
+  const total = gridW * gridH;
+  terrain.fill(TerrainType.Ocean);
+
+  let clipMask: Uint8Array | null = null;
+  if (clipPolygon && clipPolygon.length >= 3) {
+    clipMask = new Uint8Array(total);
+    scanlineFillPolygons(gridW, gridH, [clipPolygon], (rowOffset, xStart, xEnd) => {
+      for (let x = xStart; x <= xEnd; x++) {
+        clipMask![rowOffset + x] = 1;
+      }
+    });
+  }
+
+  scanlineFillPolygons(gridW, gridH, landRings, (rowOffset, xStart, xEnd) => {
+    for (let x = xStart; x <= xEnd; x++) {
+      const idx = rowOffset + x;
+      if (!clipMask || clipMask[idx] === 1) {
+        terrain[idx] = TerrainType.Plains;
+      }
+    }
+  });
+
+  for (const z of biomeZones) {
+    if (z.terrain !== TerrainType.Forest || z.polygon.length < 3) continue;
+    scanlineFillPolygons(gridW, gridH, [z.polygon], (rowOffset, xStart, xEnd) => {
+      for (let x = xStart; x <= xEnd; x++) {
+        const idx = rowOffset + x;
+        if (terrain[idx] !== TerrainType.Ocean) {
+          terrain[idx] = TerrainType.Forest;
+        }
+      }
+    });
+  }
+
+  for (const z of biomeZones) {
+    if (z.terrain !== TerrainType.Highlands || z.polygon.length < 3) continue;
+    scanlineFillPolygons(gridW, gridH, [z.polygon], (rowOffset, xStart, xEnd) => {
+      for (let x = xStart; x <= xEnd; x++) {
+        const idx = rowOffset + x;
+        if (terrain[idx] !== TerrainType.Ocean) {
+          terrain[idx] = TerrainType.Highlands;
+        }
+      }
+    });
+  }
+
+  let totalLandTiles = 0;
+  for (let i = 0; i < total; i++) {
+    if (terrain[i] !== TerrainType.Ocean) totalLandTiles++;
+  }
+  return totalLandTiles;
+}
+
 export function generateRegionalMap(id: MapId): GeneratedMap {
   const existing = mapCache.get(id);
   if (existing) return existing;
@@ -1096,83 +1196,87 @@ export function generateRegionalMap(id: MapId): GeneratedMap {
     points: rv.coords.map(([lon, lat]) => projectLonLat(lon, lat, bounds, gridW, gridH)),
   }));
 
-  // 3. Sample exact land/biome mask onto the stage's dynamic simulation grid via fast offscreen canvas fill
+  // 3. Sample exact land/biome mask onto the stage's dynamic simulation grid
   const total = gridW * gridH;
   const terrain = new Uint8Array(total);
   const isCoast = new Uint8Array(total);
-
-  const maskCanvas = document.createElement('canvas');
-  maskCanvas.width = gridW;
-  maskCanvas.height = gridH;
-  const mctx = maskCanvas.getContext('2d')!;
-  mctx.fillStyle = '#000000';
-  mctx.fillRect(0, 0, gridW, gridH);
-
-  mctx.save();
-  if (clipPolygon && clipPolygon.length >= 3) {
-    mctx.beginPath();
-    mctx.moveTo(clipPolygon[0][0], clipPolygon[0][1]);
-    for (let i = 1; i < clipPolygon.length; i++) {
-      mctx.lineTo(clipPolygon[i][0], clipPolygon[i][1]);
-    }
-    mctx.closePath();
-    mctx.clip();
-  }
-
-  // Fill exact real geographic landmass in RED channel
-  mctx.fillStyle = '#FF0000';
-  mctx.beginPath();
-  for (const ring of landRings) {
-    if (ring.length < 3) continue;
-    mctx.moveTo(ring[0][0], ring[0][1]);
-    for (let i = 1; i < ring.length; i++) {
-      mctx.lineTo(ring[i][0], ring[i][1]);
-    }
-    mctx.closePath();
-  }
-  mctx.fill('evenodd');
-
-  // Stamp real forest & highland zones inside landmass using source-atop
-  mctx.globalCompositeOperation = 'source-atop';
-  for (const z of biomeZones) {
-    if (z.terrain !== TerrainType.Forest) continue;
-    mctx.fillStyle = '#00FF00';
-    mctx.beginPath();
-    mctx.moveTo(z.polygon[0][0], z.polygon[0][1]);
-    for (let i = 1; i < z.polygon.length; i++) {
-      mctx.lineTo(z.polygon[i][0], z.polygon[i][1]);
-    }
-    mctx.closePath();
-    mctx.fill();
-  }
-  for (const z of biomeZones) {
-    if (z.terrain !== TerrainType.Highlands) continue;
-    mctx.fillStyle = '#0000FF';
-    mctx.beginPath();
-    mctx.moveTo(z.polygon[0][0], z.polygon[0][1]);
-    for (let i = 1; i < z.polygon.length; i++) {
-      mctx.lineTo(z.polygon[i][0], z.polygon[i][1]);
-    }
-    mctx.closePath();
-    mctx.fill();
-  }
-  mctx.restore();
-
-  const pixels = mctx.getImageData(0, 0, gridW, gridH).data;
   let totalLandTiles = 0;
 
-  for (let i = 0; i < total; i++) {
-    const p = i * 4;
-    const r = pixels[p];
-    const g = pixels[p + 1];
-    const b = pixels[p + 2];
-    if (r > 96 || g > 96 || b > 96) {
-      totalLandTiles++;
-      if (b > 110) terrain[i] = TerrainType.Highlands;
-      else if (g > 110) terrain[i] = TerrainType.Forest;
-      else terrain[i] = TerrainType.Plains;
-    } else {
-      terrain[i] = TerrainType.Ocean;
+  if (typeof document === 'undefined') {
+    totalLandTiles = rasterizeMapHeadless(gridW, gridH, landRings, clipPolygon, biomeZones, terrain);
+  } else {
+    const maskCanvas = document.createElement('canvas');
+    maskCanvas.width = gridW;
+    maskCanvas.height = gridH;
+    const mctx = maskCanvas.getContext('2d')!;
+    mctx.fillStyle = '#000000';
+    mctx.fillRect(0, 0, gridW, gridH);
+
+    mctx.save();
+    if (clipPolygon && clipPolygon.length >= 3) {
+      mctx.beginPath();
+      mctx.moveTo(clipPolygon[0][0], clipPolygon[0][1]);
+      for (let i = 1; i < clipPolygon.length; i++) {
+        mctx.lineTo(clipPolygon[i][0], clipPolygon[i][1]);
+      }
+      mctx.closePath();
+      mctx.clip();
+    }
+
+    // Fill exact real geographic landmass in RED channel
+    mctx.fillStyle = '#FF0000';
+    mctx.beginPath();
+    for (const ring of landRings) {
+      if (ring.length < 3) continue;
+      mctx.moveTo(ring[0][0], ring[0][1]);
+      for (let i = 1; i < ring.length; i++) {
+        mctx.lineTo(ring[i][0], ring[i][1]);
+      }
+      mctx.closePath();
+    }
+    mctx.fill('evenodd');
+
+    // Stamp real forest & highland zones inside landmass using source-atop
+    mctx.globalCompositeOperation = 'source-atop';
+    for (const z of biomeZones) {
+      if (z.terrain !== TerrainType.Forest) continue;
+      mctx.fillStyle = '#00FF00';
+      mctx.beginPath();
+      mctx.moveTo(z.polygon[0][0], z.polygon[0][1]);
+      for (let i = 1; i < z.polygon.length; i++) {
+        mctx.lineTo(z.polygon[i][0], z.polygon[i][1]);
+      }
+      mctx.closePath();
+      mctx.fill();
+    }
+    for (const z of biomeZones) {
+      if (z.terrain !== TerrainType.Highlands) continue;
+      mctx.fillStyle = '#0000FF';
+      mctx.beginPath();
+      mctx.moveTo(z.polygon[0][0], z.polygon[0][1]);
+      for (let i = 1; i < z.polygon.length; i++) {
+        mctx.lineTo(z.polygon[i][0], z.polygon[i][1]);
+      }
+      mctx.closePath();
+      mctx.fill();
+    }
+    mctx.restore();
+
+    const pixels = mctx.getImageData(0, 0, gridW, gridH).data;
+
+    for (let i = 0; i < total; i++) {
+      const p = i * 4;
+      const r = pixels[p];
+      const g = pixels[p + 1];
+      const b = pixels[p + 2];
+      if (r > 96 || g > 96 || b > 96) {
+        totalLandTiles++;
+        if (b > 110) terrain[i] = TerrainType.Highlands;
+        else if (g > 110) terrain[i] = TerrainType.Forest;
+        else terrain[i] = TerrainType.Plains;
+      } else {
+        terrain[i] = TerrainType.Ocean;
+      }
     }
   }
 

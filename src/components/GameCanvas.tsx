@@ -11,6 +11,9 @@ import {
   GRID_H,
   GRID_W,
   HudSnapshot,
+  PACT_BREAK_WARNING_SEC,
+  PACT_END_GRACE_SEC,
+  PendingWarConfirmation,
   RegimentClass,
   TERRAIN_INFO,
   TerrainType,
@@ -63,6 +66,7 @@ interface GameCanvasProps {
   onHudUpdate: (snap: HudSnapshot) => void;
   onHoverChange: (hover: HoverInfo | null) => void;
   onModeAutoReset: (mode: CommandMode) => void;
+  onRequestDeclareWar: (req: PendingWarConfirmation) => void;
 }
 
 export const GameCanvas: React.FC<GameCanvasProps> = ({
@@ -76,6 +80,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   onHudUpdate,
   onHoverChange,
   onModeAutoReset,
+  onRequestDeclareWar,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -90,6 +95,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const onHudRef = useRef(onHudUpdate);
   const onHoverRef = useRef(onHoverChange);
   const onModeResetRef = useRef(onModeAutoReset);
+  const onRequestDeclareWarRef = useRef(onRequestDeclareWar);
 
   modeRef.current = commandMode;
   musterClassRef.current = musterClass;
@@ -99,6 +105,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   onHudRef.current = onHudUpdate;
   onHoverRef.current = onHoverChange;
   onModeResetRef.current = onModeAutoReset;
+  onRequestDeclareWarRef.current = onRequestDeclareWar;
 
   useEffect(() => {
     if (rendererRef.current) {
@@ -477,7 +484,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 title: realm.name,
                 subtitle: pact
                   ? pact.status === 'ACTIVE'
-                    ? `Active Pact (${Math.ceil(pact.remainingSec)}s) · Click to issue 12s break warning`
+                    ? `Active Pact (${Math.ceil(pact.remainingSec)}s) · Click for ${PACT_BREAK_WARNING_SEC}s break warning + ${PACT_END_GRACE_SEC}s grace`
                     : `Pact breaking (${Math.ceil(pact.breakCountdown)}s left)`
                   : 'Click to propose a 3-minute Diplomatic Pact (+40% allied trade)',
                 tone: pact ? 'crimson' : 'emerald',
@@ -1140,14 +1147,40 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             }
           } else {
             engine.clearAllSelections();
-            engine.launchAttack(
-              1,
-              cell.x,
-              cell.y,
-              allocRef.current,
-              focused,
-              focused ? ptr.dragStartCell : null
-            );
+            const dragStart = focused ? ptr.dragStartCell : null;
+            const intent = engine.inspectPlayerAttackIntent(cell.x, cell.y, dragStart);
+            if (intent.status === 'READY') {
+              engine.launchAttack(
+                1,
+                intent.resolvedX ?? cell.x,
+                intent.resolvedY ?? cell.y,
+                allocRef.current,
+                focused,
+                dragStart
+              );
+            } else if (intent.status === 'NEEDS_WAR_DECLARATION' && intent.targetRealmId) {
+              onRequestDeclareWarRef.current({
+                targetRealmId: intent.targetRealmId,
+                targetName: intent.targetName ?? 'Rival Realm',
+                countdownSec: intent.countdownSec ?? 20,
+                hasClaim: Boolean(intent.hasClaim),
+                isTruceBreak: Boolean(intent.isTruceBreak),
+                truceRemainingSec: intent.truceRemainingSec ?? 0,
+                defendingAllyNames: intent.defendingAllyNames ?? [],
+                queuedOrder:
+                  intent.resolvedX !== undefined && intent.resolvedY !== undefined
+                    ? {
+                        targetX: intent.resolvedX,
+                        targetY: intent.resolvedY,
+                        allocationPct: allocRef.current,
+                        isFocused: focused,
+                      }
+                    : null,
+              });
+            } else if (intent.status === 'BLOCKED' && intent.blockReason) {
+              engine.setAlert(intent.blockReason, 'crimson');
+              audioEngine.playUiClick();
+            }
           }
           onHudRef.current(engine.getHudSnapshot());
         }
